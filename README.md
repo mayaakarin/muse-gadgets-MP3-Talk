@@ -86,6 +86,7 @@ python3 speak_stream.py --text "こんにちは" --output ~/workspace/your_files
 
 - `--voice` で声を指定（既定は default）。`--language` 既定は ja。`--text-stdin` で標準入力からも読める
 - 並行開始が肝心なので、実際は合成スクリプトをバックグラウンドで起動し、直後にガジェットへ `media.stream_file` を出す。合成完了を待ってから出すと、ただの完成済みMP3再生になる
+- 声を変更するならば、Museにどの声を使うかを支持して、コードを書き換えてもらう
 
 ## トーク返答の形（お約束側）
 
