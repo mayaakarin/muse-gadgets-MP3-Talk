@@ -28,7 +28,7 @@ Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ペ
     - `CONFIG_MUSE_HATCH_COMPACT_BUFFERS=y`
     - `CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y`
     - 無いと内部メモリ約31.6KBでdraw_file(画像送信)が failed to allocate になる。入れた後は内部54,263Bで画像は送れるようになる
-    既存のdraw_file利用するときは必須## 中身
+    既存のdraw_file利用するときは必須
 
 - `media_stream_file.patch` — ESP32側。muse-gadget-sdk `e1daf8d`（2026-12-09）に対する統合パッチ1本、10ファイル +1481/-2
 - `speak_stream.py` — VM側。TTSの出力を追記中のMP3ファイルへ書き続けるスクリプト
@@ -58,7 +58,8 @@ Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ペ
 
 ## 前提と適用
 
-- 対象: ESP32-S3、PSRAMあり、240x320で実機確認（FNK0104B）。200x200未満の画面は `page` でも字幕帯に落ちる
+- テスト機: ESP32-S3、PSRAMあり、240x320で実機確認（FNK0104B）。200x200未満の画面は `page` でも字幕帯に落ちる
+- 標準のCJK_Font(自分は必要なので入れました）
 - 土台は muse-gadget-sdk `e1daf8d`。パッチはそのまま当たることを確認済み（2026-12-16、素のtreeで `git apply --check`）
 
 ```
@@ -76,8 +77,6 @@ CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
 
 後ろ2つは必須。無いと内部メモリ約31.6KBで、240x320画像の `display.draw_file` が failed to allocate で繰り返し失敗した。入れた後は内部54,263B、PSRAM 3,271,512Bで画像＋音声の複合送信が送れた。
 
-- 日本語字幕を出すならCJKフォントも有効にする（標準フォントで確認。℃は豆腐になるので「度」と送る）
-- ビルド・書き込みは通常のボード手順通り。起動後、registerに `media.stream_file {path, text?, kind?}` が出て `media.file` が無いことを確認する
 
 ## VM側の使い方
 実際はMuseのお約束で吸収するので、ユーザーは意識することはない。
@@ -89,6 +88,7 @@ python3 speak_stream.py --text "こんにちは" --output ~/workspace/your_files
 - `--voice` で声を指定（既定は default）。`--language` 既定は ja。`--text-stdin` で標準入力からも読める
 - 並行開始が肝心なので、実際は合成スクリプトをバックグラウンドで起動し、直後にガジェットへ `media.stream_file` を出す。合成完了を待ってから出すと、ただの完成済みMP3再生になる
 - 声を変更するならば、Museにどの声を使うかを支持して、コードを書き換えてもらう
+- speak_stream.pyは、テスト用に作成したため、お好みでユーザーが変更する
 
 ## トーク返答の形（お約束側）
 
