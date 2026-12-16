@@ -101,7 +101,7 @@ python3 speak_stream.py --text "こんにちは" --output ~/workspace/your_files
 
 - Synthesis first byte: about 540–680 ms (does not depend on character count)
 - Until playback starts: about 520–600 ms from the command (examples of 368 ms for a finished MP3 and 374 ms while appending)
-- From talk arrival to synthesis start: about 2 seconds (including reply creation time)
+- From Talk arrival to the start of audio transmission: as little as 2 seconds, depending on how long Muse takes to generate a reply.
 
 ## Verified / unverified
 
