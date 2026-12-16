@@ -3,25 +3,35 @@
 Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ページ）で出すための部品一式。
 2026-12-15時点で仮完成、あとは様子見。きれいに整えた公開版ではなく、再現できる材料をそろえた版。
 
-## 中身
+## 何ができるか
+
+## トーク用に音声(おしゃべり)を返す。
+
+既存で作成されたものは、別途TTSを用意しているが、当機能では不要。
+Museですべて補う。
+前作も同じ作りだが、今回は特にトーク機能特化にした。
+
+基本はMP3再生だが、ストリーミング機能、返答テキスト表示用にページ単位で表示などを追加した。
+
+ストリーミングでは3分程度の再生テストをした。
+
+### コマンド仕様
+
+Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ページ）で出す。合成中のMP3を追いかけて再生するので、全文の合成完了を待たずに鳴り始める。
+
+- コマンドは1つ: `media.stream_file {path, text?, kind?}`
+- `path` 必須。VM上のMP3ファイルの場所
+- `text` 任意。表示する全文。プレーンテキストのみ、markdownなし。上限2,000バイト
+- `kind` 任意。`caption` は字幕帯、`page` は全面リーダー。通常はcaption。text無しは音声のみ
+- スイッチ `CONFIG_HOMEHUB_MP3_COMMAND=y` を明示的に入れる（既定n）
+- 必須オプション:既存のdraw_fileを利用するとき
+    - `CONFIG_MUSE_HATCH_COMPACT_BUFFERS=y`
+    - `CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y`
+    - 無いと内部メモリ約31.6KBでdraw_file(画像送信)が failed to allocate になる。入れた後は内部54,263Bで画像は送れるようになる
+    既存のdraw_file利用するときは必須## 中身
 
 - `media_stream_file.patch` — ESP32側。muse-gadget-sdk `e1daf8d`（2026-12-09）に対する統合パッチ1本、10ファイル +1481/-2
 - `speak_stream.py` — VM側。TTSの出力を追記中のMP3ファイルへ書き続けるスクリプト
-
-## 何ができるか
-
-コマンドは1つだけ。
-
-```
-media.stream_file {path, text?, kind?}
-```
-
-- `path` 必須。VM上のMP3ファイルの場所
-- `text` 任意。表示する全文。プレーンテキストのみ、markdownなし（字幕が崩れる）。上限2,000バイト
-- `kind` 任意。`caption` は字幕帯、`page` は全面リーダー（ページドーン）。省略時は `page` 扱い（コードの既定）。運用上は通常 `caption` を明示し、`page` はあえて設定した時だけ。text無しは音声のみ（kindは無視）
-- 知らない `kind` は `invalid_params` でエラーになる
-- `media.file` の置き換え。共存させない。完成済みMP3も同じ口で鳴る（追記が終わっているだけ）
-- `media.stop` は無い。次の `stream_file` が来たら今のを捨てて乗り換える（保持は1つだけ、世代管理なし）。渡し済みの音声は鳴り切るので即止まりはしない
 
 ## 仕組み
 
@@ -68,6 +78,7 @@ CONFIG_MUSE_STATIC_BUFFERS_IN_PSRAM=y
 - ビルド・書き込みは通常のボード手順通り。起動後、registerに `media.stream_file {path, text?, kind?}` が出て `media.file` が無いことを確認する
 
 ## VM側の使い方
+実際はMuseのお約束で吸収するので、ユーザーは意識することはない。
 
 ```
 python3 speak_stream.py --text "こんにちは" --output ~/workspace/your_files/reply.mp3 --force
@@ -81,7 +92,6 @@ python3 speak_stream.py --text "こんにちは" --output ~/workspace/your_files
 - 既存トークの返答は1文字（全角スペース）だけ返す。これは返答本文ではなく、既存トークの終了フラグ
 - 本体（文字＋音声）は `media.stream_file` で送る。トークターンに本文を重複させない
 - 流れは並行。1文字を返して既存トークが終了判定に入るのと並んで、MP3コマンドが字幕・再生を始める
-- 声は合成時に好みのものを指定する。設定ファイルに声は入っていない
 
 ## 数字（実測、240x320機）
 
