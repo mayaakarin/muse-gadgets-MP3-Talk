@@ -36,6 +36,10 @@ Puts Muse's reply out as voice + captions (or a full-screen page) on a Muse Gadg
 
 ## How it works
 
+When the VM receives the response text, it starts speech synthesis and continuously appends the generated audio to an MP3 file.
+The ESP32 gadget receives the MP3 file path, response text, and display mode as command arguments. It reads the file in small chunks and starts playback without waiting for speech synthesis to complete.
+The response text is displayed as captions.
+
 This is not a socket pouring data out. The ESP32 chases, with Range requests, an MP3 file on the VM that is still being appended to: a file transfer in pieces.
 From the playback side it looks like streaming; from the comms side it is polling. It is not HTTP chunked transfer either.
 
