@@ -1,0 +1,1701 @@
+diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
+index 9d12dea..d8dfdea 100644
+--- a/esp32/components/muse/muse_ui.c
++++ b/esp32/components/muse/muse_ui.c
+@@ -572,6 +572,22 @@ static uint16_t *s_image_buf;
+ static atomic_uint s_image_hide_ms;
+ static lv_area_t s_image_area;
+ static bool s_image_dirty;
++#if CONFIG_HOMEHUB_MP3_COMMAND
++static lv_obj_t *s_media_parent; /* the screen the own page is built on (build_overlays) */
++static lv_obj_t *s_media_layer; /* media.stream_file's own page, doubled over the face */
++static lv_obj_t *s_text_view;   /* its full-screen reader (kind "page") */
++static lv_obj_t *s_text_lbl;
++static lv_obj_t *s_media_caption;  /* its caption band (kind "caption") */
++static SemaphoreHandle_t s_text_mutex;
++static char *s_text_buf;        /* page text handed over, waiting for text_sync() */
++static char *s_caption_buf;     /* caption handed over, waiting for text_sync() */
++static bool s_text_shown;
++static bool s_text_hide;        /* muse_ui_hide_text() waiting for a frame */
++static uintptr_t s_text_owner;  /* whose page is up (or handed over), 0 for none */
++static uintptr_t s_text_dismissed;  /* owner closed by a tap: its later captions stay down */
++static int64_t s_text_page_us;  /* when the reader last paged down */
++static int s_text_page_chars;   /* chars on one reader page, for pacing */
++#endif
+ static bool s_ready;
+ /* The avatar face (muse_ui_face_bg_set): the picture under the home's
+  * chrome in Pixel Muse's place. s_face_bg_buf is what LVGL draws (LVGL task
+@@ -2301,6 +2317,206 @@ static void image_hide_locked(void)
+     xSemaphoreGive(s_image_mutex);
+ }
+ 
++#if CONFIG_HOMEHUB_MP3_COMMAND
++static void on_text_clicked(lv_event_t *e);
++
++/* media.stream_file's own page, doubled over the face: a transparent
++ * full-screen layer holding the front, with the avatar reply's
++ * caption band and the page reply's reader on it. The stock UI
++ * keeps switching behind it unseen. A tap on it closes it.
++ * The reader is in the caption font at its full 16 px for every
++ * script (the caption band's small Latin font is not used there),
++ * wrapping to the panel, and only built where a page fits (200 px
++ * or more each way); smaller panels keep the caption band.
++ * Built on the first text handed over and deleted when the page
++ * closes (text_release_locked), so a gadget that is not showing
++ * media text holds none of its objects or label copies. With the
++ * display lock held (text_sync, the frame tick). */
++static void build_media_layer(void)
++{
++    s_media_layer = lv_obj_create(s_media_parent ? s_media_parent : lv_screen_active());
++    lv_obj_remove_style_all(s_media_layer);
++    lv_obj_set_size(s_media_layer, s_w, s_h);
++    lv_obj_set_pos(s_media_layer, 0, 0);
++    lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(s_media_layer, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(s_media_layer, on_text_clicked, LV_EVENT_CLICKED, NULL);
++    s_media_caption = make_label(s_media_layer, caption_font(), COLOR_CAPTION);
++    lv_obj_set_size(s_media_caption, SMALL_BAND_W, caption_band_h());
++    lv_obj_set_style_pad_ver(s_media_caption, 2, 0);
++    lv_obj_set_style_pad_hor(s_media_caption, 6, 0);
++    lv_obj_set_style_text_line_space(s_media_caption, 2, 0);
++    muse_theme_set_style_bg_color(s_media_caption, lv_color_black(), 0);
++    lv_obj_set_style_bg_opa(s_media_caption, LV_OPA_70, 0);
++    lv_label_set_long_mode(s_media_caption, LV_LABEL_LONG_MODE_DOTS);
++    lv_obj_align(s_media_caption, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
++    lv_obj_add_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
++    if (s_w >= 200 && s_h >= 200) {
++        s_text_view = lv_obj_create(s_media_layer);
++        lv_obj_set_size(s_text_view, s_w, s_h);
++        lv_obj_set_pos(s_text_view, 0, 0);
++        lv_obj_set_style_bg_color(s_text_view, lv_color_hex(0x000000), 0);
++        lv_obj_set_style_bg_opa(s_text_view, LV_OPA_COVER, 0);
++        lv_obj_set_style_border_width(s_text_view, 0, 0);
++        lv_obj_set_style_pad_all(s_text_view, 8, 0);
++        lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_event_cb(s_text_view, on_text_clicked, LV_EVENT_CLICKED, NULL);
++        s_text_lbl = lv_label_create(s_text_view);
++        lv_obj_set_width(s_text_lbl, s_w - 16);
++        lv_obj_set_style_text_font(s_text_lbl, caption_font(), 0);
++        lv_obj_set_style_text_color(s_text_lbl, lv_color_hex(COLOR_CAPTION), 0);
++        lv_obj_set_style_text_align(s_text_lbl, LV_TEXT_ALIGN_LEFT, 0);
++        lv_label_set_long_mode(s_text_lbl, LV_LABEL_LONG_MODE_WRAP);
++    }
++}
++
++/* With the display lock and s_text_mutex held. The page closes for
++ * good until the next text: handed-over text that never went up is
++ * freed, and the layer with its reader, caption band and their
++ * label copies is deleted rather than hidden, so none of it is
++ * held while the face is back. Async: a tap closes the page from
++ * inside the layer's own event. */
++static void text_release_locked(void)
++{
++    heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
++    s_text_buf = NULL;
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = NULL;
++    s_text_owner = 0;
++    if (s_media_layer) {
++        lv_obj_delete_async(s_media_layer);
++        s_media_layer = NULL;
++        s_text_view = NULL;
++        s_text_lbl = NULL;
++        s_media_caption = NULL;
++    }
++    s_text_shown = false;
++    s_text_hide = false;
++    s_text_page_chars = 0;
++}
++
++/* With the display lock held. */
++static void text_hide_locked(void)
++{
++    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
++    text_release_locked();
++    xSemaphoreGive(s_text_mutex);
++}
++
++/* UTF-8 code points, not bytes: pacing is per character read. */
++static int count_text_points(const char *s)
++{
++    int n = 0;
++    while (*s) {
++        if ((*s & 0xC0) != 0x80) n++;
++        s++;
++    }
++    return n;
++}
++
++/* Page interval from the page's character count: 3 s base + 100 ms per
++ * character, capped at 30 s. A full 240x320 page holds ~190 chars, so it
++ * gets ~22 s instead of the old fixed 3 s; a short note stays near 3 s.
++ * 100 ms/char is ~600 chars/min, a comfortable reading pace; adjust the
++ * constant if it still feels fast or slow. (The kind:"text" reader's
++ * pacing, kept as it was: the page is for reading, and the voice's own
++ * pace is not known until the stream ends.) */
++static int64_t text_page_interval_us(void)
++{
++    int64_t us = 3000000LL + (int64_t)s_text_page_chars * 100000LL;
++    if (us > 30000000LL) us = 30000000LL;
++    return us;
++}
++
++/* Each frame: shows handed-over text on media's own page and pages the
++ * reader down at reading pace. The page holds the front: it is moved
++ * back over whatever the stock UI put up, so a talk turn's switching
++ * behind it is not seen. Nothing here takes it down at a play's end;
++ * a tap or the next command does. */
++static void text_sync(void)
++{
++    if (!s_text_mutex) return;
++    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
++    if ((s_caption_buf || s_text_buf) && !s_media_layer) {
++        build_media_layer();
++    }
++    if (s_caption_buf) {
++        /* The caption band on the own page, over the avatar: the small
++         * screen's band as set_caption_font() dresses it (CJK in the
++         * 16 px caption font, else two lines of unscii-8). */
++        bool cjk = muse_text_has_cjk(s_caption_buf);
++        lv_obj_set_style_text_font(s_media_caption,
++                                   cjk ? caption_font() : &lv_font_unscii_8, 0);
++        lv_obj_set_height(s_media_caption,
++                          cjk ? lv_font_get_line_height(caption_font()) + 6
++                              : caption_band_h());
++        lv_obj_align(s_media_caption, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
++        lv_label_set_text(s_media_caption, s_caption_buf);
++        heap_caps_free(s_caption_buf);
++        s_caption_buf = NULL;
++        if (s_text_view) {
++            lv_label_set_text(s_text_lbl, "");   /* the reader's copy goes back */
++            lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
++        }
++        lv_obj_remove_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
++        muse_menu_close();
++        lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_HIDDEN);
++        muse_state_set_asleep(false);
++        s_text_shown = true;
++        s_text_hide = false;
++    }
++    if (s_text_buf) {
++        int total_chars = count_text_points(s_text_buf);
++        lv_label_set_text(s_text_lbl, s_text_buf);
++        heap_caps_free(s_text_buf);
++        s_text_buf = NULL;
++        lv_obj_scroll_to(s_text_view, 0, 0, LV_ANIM_OFF);
++        muse_menu_close();
++        lv_label_set_text(s_media_caption, "");   /* the band's copy goes back */
++        lv_obj_add_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_remove_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_update_layout(s_text_view);
++        muse_state_set_asleep(false);
++        s_text_shown = true;
++        s_text_hide = false;
++        /* Chars on one page = total chars / page count, from the laid-out
++         * content height; the scroll step is one page (s_h - 48). The last
++         * page may be shorter, so its interval is a slight overestimate. */
++        int page_h = s_h - 48;
++        int content_h = lv_obj_get_height(s_text_lbl);
++        int pages = (content_h > 0 && page_h > 0)
++                        ? (content_h + page_h - 1) / page_h : 1;
++        s_text_page_chars = total_chars / pages;
++        if (s_text_page_chars < 1) s_text_page_chars = 1;
++        s_text_page_us = esp_timer_get_time();
++    }
++    if (s_text_hide) {
++        text_release_locked();   /* closed by the next command: nothing held */
++    }
++    if (s_text_shown) {
++        lv_obj_move_foreground(s_media_layer);   /* the own page holds the front */
++    }
++    if (s_text_shown && s_text_view && !lv_obj_has_flag(s_text_view, LV_OBJ_FLAG_HIDDEN) &&
++        esp_timer_get_time() - s_text_page_us > text_page_interval_us()) {
++        if (lv_obj_get_scroll_bottom(s_text_view) > 0) {
++            lv_obj_scroll_by(s_text_view, 0, -(s_h - 48), LV_ANIM_ON);
++        }
++        s_text_page_us = esp_timer_get_time();
++    }
++    xSemaphoreGive(s_text_mutex);
++}
++
++static void on_text_clicked(lv_event_t *e)
++{
++    (void)e;
++    /* A tap closes the own page; this play's later captions (handed
++     * over chunk by chunk) do not put it back up. */
++    s_text_dismissed = s_text_owner;
++    text_hide_locked();
++}
++#endif
++
+ /* Each frame: takes the image down when its time on screen is up
+  * (muse_ui_image_hide_after), shows a new one and redraws
+  * what the download changed. */
+@@ -2327,6 +2543,9 @@ static void image_sync(void)
+         s_image_dsc.data_size = (size_t)s_w * s_h * sizeof(uint16_t);
+         s_image_dsc.data = (const uint8_t *)s_image_buf;
+         muse_menu_close();
++#if CONFIG_HOMEHUB_MP3_COMMAND
++        text_hide_locked();   /* the text reader sits over the image */
++#endif
+         lv_image_set_src(s_image, &s_image_dsc);
+         lv_obj_remove_flag(s_image, LV_OBJ_FLAG_HIDDEN);
+         if (!muse_passcode_ui_locked_face()) {
+@@ -2815,6 +3034,14 @@ static void build_overlays(void)
+     lv_obj_set_pos(s_image, 0, 0);
+     lv_obj_add_flag(s_image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(s_image, on_image_clicked, LV_EVENT_CLICKED, NULL);
++#if CONFIG_HOMEHUB_MP3_COMMAND
++    /* media.stream_file's own page is not built here: text_sync()
++     * builds it on the first text handed over and deletes it when
++     * the page closes, so it holds nothing while the face is up.
++     * Only its parent screen is remembered, so it is rebuilt on
++     * the same screen it was first built on. */
++    s_media_parent = scr;
++#endif
+ #if CONFIG_MUSE_WATCHER_CAMERA
+     s_camera_hint = lv_btn_create(scr);
+     lv_obj_set_size(s_camera_hint, 244, 46);
+@@ -4060,6 +4287,9 @@ static void frame_tick_body(void)
+         send_snapshot();
+     }
+     image_sync();
++#if CONFIG_HOMEHUB_MP3_COMMAND
++    text_sync();
++#endif
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+     notify_sync();
+ #endif
+@@ -4080,6 +4310,8 @@ static void frame_tick_body(void)
+ #endif
+         if (to_face) {
+             image_hide_locked();
++            /* media.stream_file's own page is not taken down here: it
++             * holds the front over the talk turn's switching. */
+             muse_ui_show_face();
+         }
+ #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
+@@ -4131,6 +4363,9 @@ static void frame_tick_body(void)
+ #endif
+     if (muse_menu_tick(now)) {
+         image_hide_locked();
++#if CONFIG_HOMEHUB_MP3_COMMAND
++        text_hide_locked();
++#endif
+         return;   /* the menu covers the face */
+     }
+     if (s_image_dsc.data && !image_held_off()) {
+@@ -4345,6 +4580,9 @@ esp_err_t muse_ui_start(void)
+     }
+ 
+     s_image_mutex = xSemaphoreCreateMutex();
++#if CONFIG_HOMEHUB_MP3_COMMAND
++    s_text_mutex = xSemaphoreCreateMutex();
++#endif
+     muse_board->display_lock(-1);
+     /* Until someone picks a Text size, replies keep the size they had before
+      * there was one: Montserrat 14 on a small screen's full-screen page,
+@@ -4600,12 +4838,93 @@ void muse_ui_image_hide(void)
+     }
+     muse_board->display_lock(-1);
+     image_hide_locked();
++#if CONFIG_HOMEHUB_MP3_COMMAND
++    text_hide_locked();   /* back to the face clears the reader too */
++#endif
+ #if CONFIG_MUSE_WATCHER_CAMERA
+     if (s_camera_hint) lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
+ #endif
+     muse_board->display_unlock();
+ }
+ 
++#if CONFIG_HOMEHUB_MP3_COMMAND
++bool muse_ui_show_text(const char *text, uintptr_t owner)
++{
++    if (!s_ready || s_w < 200 || s_h < 200 || !text || !text[0]) {
++        return false;   /* no page fits this panel; the caption band takes it */
++    }
++    size_t len = strlen(text);
++    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
++    if (!copy) {
++        return false;
++    }
++    memcpy(copy, text, len + 1);
++    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
++    if (owner == s_text_dismissed) {
++        heap_caps_free(copy);   /* closed by a tap: stays down */
++        xSemaphoreGive(s_text_mutex);
++        return true;
++    }
++    heap_caps_free(s_text_buf);
++    s_text_buf = copy;
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = NULL;
++    s_text_owner = owner;
++    s_text_hide = false;
++    xSemaphoreGive(s_text_mutex);
++    return true;
++}
++
++/* One caption page of an avatar reply, on the own page's band over the
++ * avatar. Handed over chunk by chunk as the play goes; the last one
++ * stays up after the play ends, until a tap or the next command. */
++bool muse_ui_show_caption(const char *text, uintptr_t owner)
++{
++    if (!s_ready || !text || !text[0]) {
++        return false;
++    }
++    size_t len = strlen(text);
++    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
++    if (!copy) {
++        return false;
++    }
++    memcpy(copy, text, len + 1);
++    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
++    if (owner == s_text_dismissed) {
++        heap_caps_free(copy);   /* closed by a tap: stays down */
++        xSemaphoreGive(s_text_mutex);
++        return true;
++    }
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = copy;
++    heap_caps_free(s_text_buf);
++    s_text_buf = NULL;
++    s_text_owner = owner;
++    s_text_hide = false;
++    xSemaphoreGive(s_text_mutex);
++    return true;
++}
++
++/* Only the owner's page comes down: a replaced play's cleanup, arriving
++ * after its replacement's page is already up, leaves that page alone. */
++void muse_ui_hide_text(uintptr_t owner)
++{
++    if (!s_ready) {
++        return;
++    }
++    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
++    if (s_text_owner == owner) {
++        heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
++        s_text_buf = NULL;
++        heap_caps_free(s_caption_buf);
++        s_caption_buf = NULL;
++        s_text_owner = 0;
++        s_text_hide = true;
++    }
++    xSemaphoreGive(s_text_mutex);
++}
++#endif
++
+ #if CONFIG_MUSE_BOARD_WXM_WG1200
+ static void clean_notify_text(char *dst, size_t cap, const char *src, const char *fallback)
+ {
+diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
+index ca6ad75..9d7ad71 100644
+--- a/esp32/components/muse/muse_ui.h
++++ b/esp32/components/muse/muse_ui.h
+@@ -98,6 +98,28 @@ void muse_ui_image_hide(void);
+  * from the frame tick; 0 or less cancels a pending hide. A new image's first
+  * rectangle or any hide cancels it too. Logged on mg.image. */
+ void muse_ui_image_hide_after(int ms);
++#if CONFIG_HOMEHUB_MP3_COMMAND
++/*
++ * media.stream_file's text, from any task, on its own page doubled
++ * over the face and holding the front (the stock talk turn switches
++ * behind it unseen). muse_ui_show_text() is the page reply: on a panel
++ * that can hold a page of text (200 px or more each way, the small
++ * layout's own bound; the FNK0104B's 240x320 qualifies) the whole text
++ * goes up at once as a full-screen reader, paging down at reading
++ * pace. muse_ui_show_caption() is the avatar reply: one caption page
++ * on the own page's band over the avatar. Either stays up after the
++ * play ends, until a tap, the next command (muse_ui_hide_text() or a
++ * new owner's text), the menu or a new image. The text is copied, and
++ * `owner` (any nonzero value the caller keeps) names whose page it
++ * is. show_text is false on a smaller panel (the caller falls back to
++ * the caption band), without PSRAM for it, or before the UI is up.
++ */
++bool muse_ui_show_text(const char *text, uintptr_t owner);
++bool muse_ui_show_caption(const char *text, uintptr_t owner);
++/* From any task: take the own page down on the next frame, if the
++ * page up (or handed over) is `owner`'s; another owner's page stays. */
++void muse_ui_hide_text(uintptr_t owner);
++#endif
+ /*
+  * The avatar face (main/mg_face.h), from any task: px is a full-panel
+  * RGB565 picture (native order, heap_caps_malloc'd, the scrim already baked
+diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
+index fe845e7..d2af060 100644
+--- a/esp32/components/muse/muse_voice.c
++++ b/esp32/components/muse/muse_voice.c
+@@ -36,6 +36,7 @@
+ #include "muse_mic_ring.h"
+ #include "muse_board.h"
+ #include "muse_chat.h"
++#include "muse_chat_priv.h"   /* muse_hatch_caption_at, for muse_voice_caption_page */
+ #include "muse_input.h"
+ #include "muse_mem.h"
+ #if CONFIG_MUSE_PHOTO_NOTES
+@@ -362,6 +363,9 @@ static volatile float s_monitor_db = -100.0f;
+ static volatile bool s_chirp;
+ static volatile bool s_loopback;
+ static volatile bool s_mp3test;
++static int16_t *s_media_pcm;   /* PCM handed over by muse_voice_request_pcm; the voice task frees it */
++static size_t s_media_samples;
++static volatile bool s_media_play;
+ static atomic_int s_call_view;
+ static atomic_bool s_ptt_call;
+ static atomic_bool s_shutdown;
+@@ -2652,7 +2656,7 @@ static void voice_task(void *arg)
+              * does the wake word opt-in. Not muse_wakeword_listening(): it
+              * reads false while resting, and briefly after a reply until the
+              * wake task applies playback off. */
+-            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
++            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_media_play && !s_loopback && !client_playing() &&
+                         !muse_wakeword_enabled();
+ #if HOLD_NOTES
+             /* A press goes first: send_held() leaves it queued and returns
+@@ -2685,7 +2689,7 @@ static void voice_task(void *arg)
+                 muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
+                 continue;
+             }
+-            if (s_chirp || s_mp3test || s_loopback) {
++            if (s_chirp || s_mp3test || s_media_play || s_loopback) {
+                 claim_audio(true);
+             }
+             if (s_chirp) {
+@@ -2707,6 +2711,20 @@ static void voice_task(void *arg)
+                 muse_wakeword_set_playback(false);
+                 pre_reset();
+             }
++            if (s_media_play) {
++                s_media_play = false;
++                int16_t *pcm = s_media_pcm;
++                size_t n = s_media_samples;
++                s_media_pcm = NULL;
++                s_media_samples = 0;
++                muse_wakeword_set_playback(true);
++                for (size_t i = 0; i < n; i += MUSE_AUDIO_CHUNK) {
++                    muse_audio_write(pcm + i, n - i < MUSE_AUDIO_CHUNK ? n - i : MUSE_AUDIO_CHUNK);
++                }
++                free(pcm);
++                muse_wakeword_set_playback(false);
++                pre_reset();
++            }
+             if (s_loopback) {
+                 s_loopback = false;
+                 muse_wakeword_set_playback(true);
+@@ -3061,6 +3079,23 @@ void muse_voice_request_mp3test(void)
+     muse_state_nudge();
+ }
+ 
++bool muse_voice_request_pcm(int16_t *pcm, size_t samples)
++{
++    if (!pcm || !samples || s_media_play) {
++        return false;
++    }
++    s_media_pcm = pcm;
++    s_media_samples = samples;
++    s_media_play = true;
++    muse_state_nudge();
++    return true;
++}
++
++bool muse_voice_caption_page(const char *text, size_t at, char *out, size_t cap)
++{
++    return muse_hatch_caption_at(text, at, out, cap);
++}
++
+ bool muse_voice_resting(void)
+ {
+     return s_resting;
+diff --git a/esp32/components/muse/muse_voice.h b/esp32/components/muse/muse_voice.h
+index 15eb53e..50abcdc 100644
+--- a/esp32/components/muse/muse_voice.h
++++ b/esp32/components/muse/muse_voice.h
+@@ -83,6 +83,18 @@ void muse_voice_request_loopback(void);
+ /* Bench test: decodes and plays a built-in MP3 reply. */
+ void muse_voice_request_mp3test(void);
+ 
++/* Plays caller-decoded 16 kHz mono PCM from the voice task, taking
++ * ownership of the buffer (freed after playback). Only one chunk may
++ * be pending; returns false, keeping ownership with the caller, when
++ * one already is. The slot frees when playback of the chunk starts, so
++ * the next chunk can be handed over while this one plays. */
++bool muse_voice_request_pcm(int16_t *pcm, size_t samples);
++
++/* The caption page holding byte `at` of `text`, wrapped as the stock
++ * reply captions are (muse_hatch_caption_at, kept inside the
++ * component). False if there is no text. */
++bool muse_voice_caption_page(const char *text, size_t at, char *out, size_t cap);
++
+ /*
+  * A musegadgets client's assistant_state (mg_assistant_state_t), for the
+  * face after a BLE turn; idle when it disconnects. Any task.
+diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
+index 8ea7608..9cf10bc 100644
+--- a/esp32/main/CMakeLists.txt
++++ b/esp32/main/CMakeLists.txt
+@@ -39,6 +39,7 @@ set(GADGET_SRCS
+     "bug_report.c"
+     "ota.c"
+     "image_fetch.c"
++    "muse_media.c"
+     "session_image.c"
+     "mg_face.c"
+     "mg_face_core.c"
+@@ -95,6 +96,7 @@ set(GADGET_REQUIRES
+     mbedtls
+     efuse
+     muse
++    minimp3
+     muse_gadget_ble
+     muse_image_id
+     # WebAssembly apps (CONFIG_MUSE_WASM_APPS); without them it builds nothing.
+diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
+index 29c6452..5816352 100644
+--- a/esp32/main/Kconfig.projbuild
++++ b/esp32/main/Kconfig.projbuild
+@@ -939,6 +939,22 @@ menu "ESP32 Device SDK"
+             image: the display backends, the LED matrix, and boards with the
+             full UI, PSRAM for the image and a JPEG decoder in ROM or hardware.
+ 
++    config HOMEHUB_MP3_COMMAND
++        bool "media.stream_file command (play an MP3 file held on the VM)"
++        depends on HOMEHUB_DISPLAY_COMMANDS
++        default n
++        help
++            Adds the media.stream_file Link command: the gadget
++            Range-fetches an MP3 file from the VM and plays it while it
++            is still being appended to (a finished file plays the same
++            way), with optional text shown as a full page (captions
++            on a small screen), replying
++            when playback starts. Off unless a build turns it on.
++            Playback goes through the voice task
++            (muse_voice_request_pcm), so enabling this on a board built
++            without MUSE_ENABLED fails the build rather than silently
++            leaving the command out.
++
+     config MUSE_AVATAR_FACE
+         bool "The avatar face: the user's Muse avatar as the home's background"
+         # Its decoder is the ROM's TJpgDec, which the ESP32-P4 doesn't have.
+diff --git a/esp32/main/app.c b/esp32/main/app.c
+index bf430bb..e2942f6 100644
+--- a/esp32/main/app.c
++++ b/esp32/main/app.c
+@@ -81,6 +81,7 @@
+ #include "noise_device_key_auth.h"
+ #include "noise_device_key_time.h"
+ #include "image_fetch.h"
++#include "muse_media.h"
+ #include "noise_tunnel.h"
+ #include "led_status.h"
+ #include "session_image.h"
+@@ -3306,6 +3307,25 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
+     noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
+     free(ctx);
+ }
++
++#if CONFIG_HOMEHUB_MP3_COMMAND
++static void media_done(const muse_media_result_t *r, void *user) {
++    draw_url_ctx_t *ctx = user;
++    cJSON *result = cJSON_CreateObject();
++    cJSON_AddBoolToObject(result, "ok", r->ok);
++    if (r->ok) {
++        cJSON *payload = cJSON_AddObjectToObject(result, "payload");
++        cJSON_AddNumberToObject(payload, "bytes", (double)r->bytes);
++        cJSON_AddNumberToObject(payload, "ms", r->ms);
++    } else {
++        cJSON *error = cJSON_AddObjectToObject(result, "error");
++        cJSON_AddStringToObject(error, "code", r->code);
++        cJSON_AddStringToObject(error, "message", r->message);
++    }
++    noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
++    free(ctx);
++}
++#endif
+ #endif
+ 
+ #if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
+@@ -3961,6 +3981,40 @@ static cJSON *on_ws_command(
+         cJSON_AddBoolToObject(async, "_async", true);
+         return async;
+     }
++#if CONFIG_HOMEHUB_MP3_COMMAND
++    if (strcmp(command, "media.stream_file") == 0) {
++        // media.stream_file takes a path on the VM and plays the MP3
++        // there, following it while it grows; text, when given, is
++        // shown while it plays, as a page or a caption by kind.
++        cJSON *target = cJSON_GetObjectItem(params, "path");
++        cJSON *text = cJSON_GetObjectItem(params, "text");
++        cJSON *kind = cJSON_GetObjectItem(params, "kind");
++        if (!cJSON_IsString(target) || !target->valuestring || !target->valuestring[0]) {
++            return command_error("missing_param", "path is required");
++        }
++        if (text && !cJSON_IsString(text)) {
++            return command_error("invalid_params", "text must be a string");
++        }
++        if (kind && !cJSON_IsString(kind)) {
++            return command_error("invalid_params", "kind must be a string");
++        }
++        draw_url_ctx_t *ctx = calloc(1, sizeof(*ctx));
++        if (!ctx) return command_error("out_of_memory", "failed to allocate");
++        ctx->session_generation = session_generation;
++        strncpy(ctx->request_id, request_id, sizeof(ctx->request_id) - 1);
++        const char *code, *message;
++        if (!muse_media_start(target->valuestring,
++                              text ? text->valuestring : NULL,
++                              kind ? kind->valuestring : NULL,
++                              media_done, ctx, &code, &message)) {
++            free(ctx);
++            return command_error(code, message);
++        }
++        cJSON *async = cJSON_CreateObject();
++        cJSON_AddBoolToObject(async, "_async", true);
++        return async;
++    }
++#endif
+     if (strcmp(command, "display.show_animation") == 0) {
+         led_status_show_animation();
+         cJSON *result = cJSON_CreateObject();
+diff --git a/esp32/main/muse_media.c b/esp32/main/muse_media.c
+new file mode 100644
+index 0000000..7a31597
+--- /dev/null
++++ b/esp32/main/muse_media.c
+@@ -0,0 +1,909 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "muse_media.h"
++#include "vm_file_path.h"
++#include "noise_control.h"
++#include "sdkconfig.h"
++
++#if CONFIG_HOMEHUB_MP3_COMMAND
++
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "cJSON.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "freertos/task.h"
++
++#include "minimp3.h"
++#include "muse_state.h"
++#include "muse_ui.h"
++#include "muse_voice.h"
++
++static const char *TAG = "link.media";
++
++#define MEDIA_POLL_MS          20
++#define MEDIA_CATCHUP_MS       200     /* caught up with the writer: wait, then fetch again */
++#define MEDIA_FETCH_CHUNK      (16 * 1024)  /* one Range fetch, capped by the frame bound */
++#define MEDIA_BUF_BYTES        (32 * 1024)  /* fetched MP3 waiting to decode, in PSRAM */
++#define MEDIA_START_BYTES      (8 * 1024)   /* fetched bytes before the first chunk plays */
++#define MEDIA_MAX_BYTES        (8 * 1024 * 1024)
++#define MEDIA_SIDECAR_BYTES    (16 * 1024)
++#define MEDIA_TEXT_MAX         2000
++#define MEDIA_STACK_BYTES      (32 * 1024)  /* minimp3 wants ~16 KB */
++#define MEDIA_OUT_RATE         16000        /* muse_audio's rate */
++#define MEDIA_PCM_SAMPLES      MEDIA_OUT_RATE  /* one second per handoff */
++#define MEDIA_CAPTION_BPS      14           /* caption page pace, the stock reading pace */
++#define MEDIA_REQ_DEADLINE_MS  10000        /* one Range request */
++#define MEDIA_FIRST_MS         30000        /* command to first handoff */
++#define MEDIA_STALL_MS         15000        /* no new MP3 bytes while not at the end */
++#define MEDIA_HANDOFF_MAX_MS   30000        /* waiting for the voice task's slot */
++#define MEDIA_HANDOFF_POLL_MS  50
++
++static void *psram_alloc(size_t n) {
++    return heap_caps_malloc_prefer(n, 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
++}
++
++// --- The job, the one held play, and the stop flag ----------------------
++//
++// One play is held at a time. A new command installs its job as pending
++// and sets the stop flag; the worker discards the current play at the
++// next fetch/decode/handoff boundary (a PCM chunk already handed to the
++// voice task still plays out) and starts the pending one. A pending
++// play replaced before it starts is answered "superseded" by the
++// replacing call. No generation numbers: the lock makes install-and-stop
++// and pick-up-and-clear each one step, so the flag can only ever name
++// the current play.
++
++typedef enum {
++    MEDIA_KIND_PAGE,          /* the whole text up at once, full-screen */
++    MEDIA_KIND_CAPTION,       /* the stock caption band, at reading pace */
++} media_kind_t;
++
++typedef struct {
++    char path[256];
++    char *text;               /* page text, PSRAM, or NULL for audio only */
++    media_kind_t kind;        /* how text is shown; ignored without text */
++    uintptr_t owner_id;       /* names this job's text on screen; never reused */
++    muse_media_done_cb done;
++    void *user;
++    int64_t t0_us;
++    bool replied;
++} media_job_t;
++
++static SemaphoreHandle_t s_lock;    /* guards s_current, s_pending, s_stop */
++static SemaphoreHandle_t s_wake;    /* the worker waits here for a pending job */
++static media_job_t *s_current;
++static media_job_t *s_pending;
++static atomic_bool s_stop;
++/* Whose text is on screen (worker only), by owner_id, 0 for none.
++ * The id, not the job: the page stays up after its play ends and the
++ * job is freed, and the next command still has to be able to close
++ * it. A play clears only its own text: a replaced play's cleanup must
++ * not take down the page or caption its replacement has already put
++ * up. The one exception is a play taking the screen over with no text
++ * of its own (audio only, or failing before it starts), which clears
++ * whoever's text it replaces. */
++static uintptr_t s_text_owner_id;
++
++static bool media_stopped(void) {
++    return atomic_load(&s_stop);
++}
++
++static void media_reply(media_job_t *job, bool ok, size_t bytes,
++                        const char *code, const char *message) {
++    if (job->replied) return;
++    job->replied = true;
++    muse_media_result_t r = {
++        .ok = ok,
++        .bytes = bytes,
++        .ms = (uint32_t)((esp_timer_get_time() - job->t0_us) / 1000),
++        .code = code,
++        .message = message,
++    };
++    job->done(&r, job->user);
++}
++
++static void media_free_job(media_job_t *job) {
++    if (!job) return;
++    free(job->text);
++    free(job);
++}
++
++/* Takes the own page (text page or caption) and the speaking mode
++ * back. With `owner`, only if that job's text is the one on screen;
++ * without, whoever's it is (a takeover with no text of its own).
++ * Worker only. A play that ends normally does not call this: its
++ * page stays up until a tap or the next command. */
++static void media_caption_clear(media_job_t *owner) {
++    if (!s_text_owner_id || (owner && s_text_owner_id != owner->owner_id)) return;
++    uintptr_t shown = s_text_owner_id;
++    s_text_owner_id = 0;
++    muse_state_set_level(0);
++    muse_ui_hide_text(shown);
++    muse_state_set_mode(MUSE_MODE_IDLE);
++}
++
++/* Puts a texted command's text on the own page first, at the start
++ * of its play and before any fetch or decode, so the stock talk
++ * turn's display behind it is covered while the audio is fetched:
++ * the whole text as a page where the panel can hold one, else (and
++ * for kind "caption") the first caption page on the band. False if
++ * nothing could go up yet (the UI not up); the first handoff then
++ * tries again. */
++static bool media_show_first_text(const char *text, media_kind_t kind,
++                                  uintptr_t owner_id, bool *page_shown,
++                                  char *shown) {
++    *page_shown = kind == MEDIA_KIND_PAGE &&
++                  muse_ui_show_text(text, owner_id);
++    if (*page_shown) return true;
++    char page[MUSE_CAPTION_MAX];
++    if (muse_voice_caption_page(text, 0, page, sizeof(page)) && page[0] &&
++        muse_ui_show_caption(page, owner_id)) {
++        strlcpy(shown, page, MUSE_CAPTION_MAX);
++        return true;
++    }
++    return false;
++}
++
++// --- Range fetch ----------------------------------------------------------
++//
++// The reply to the one GET /fs/raw in flight, written into the fetch's
++// buffer on the Noise session task. Frames of an earlier request,
++// cancelled or timed out, carry an older generation and are dropped, so
++// the fetch task never waits on them and they never touch the buffer.
++// (The same arrangement as image_fetch.c's, kept separate so this file
++// stands alone.)
++
++static struct {
++    SemaphoreHandle_t lock;
++    uint32_t generation;
++    int64_t request_id;
++    int status;
++    uint8_t *buf;
++    size_t cap;
++    size_t len;
++    bool complete;
++    bool too_large;
++} s_rx;
++
++static void media_on_frame(void *ctx, int status, const uint8_t *data, size_t len, bool end) {
++    uint32_t generation = (uint32_t)(uintptr_t)ctx;
++    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
++    if (generation == s_rx.generation) {
++        if (status != 0) {
++            s_rx.status = status;
++        }
++        if (status == NOISE_CTRL_REQ_TOO_LARGE) {
++            s_rx.too_large = true;
++            s_rx.complete = true;
++        } else if (data && len) {
++            if (s_rx.len + len <= s_rx.cap) {
++                memcpy(s_rx.buf + s_rx.len, data, len);
++                s_rx.len += len;
++            } else {
++                s_rx.too_large = true;
++            }
++        }
++        if (end) {
++            s_rx.complete = true;
++        }
++    }
++    xSemaphoreGive(s_rx.lock);
++}
++
++typedef enum {
++    MEDIA_GET_OK,       /* reply whole; status/len in s_rx */
++    MEDIA_GET_STOPPED,  /* the stop flag went up while waiting */
++    MEDIA_GET_FAILED,   /* no reply within the deadline, or refused */
++} media_get_t;
++
++/* One bounded read of a file held on the VM, over the session's request
++ * stream, into buf[0..cap). */
++static media_get_t media_get_range(const char *url_path, size_t off, size_t want,
++                                   uint8_t *buf, size_t cap) {
++    char range[48];
++    snprintf(range, sizeof(range), "bytes=%u-%u", (unsigned)off, (unsigned)(off + want - 1));
++    const char *headers[] = {"Range", range, NULL};
++    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
++    s_rx.generation++;
++    s_rx.status = 0;
++    s_rx.buf = buf;
++    s_rx.cap = cap;
++    s_rx.len = 0;
++    s_rx.complete = false;
++    s_rx.too_large = false;
++    uint32_t generation = s_rx.generation;
++    xSemaphoreGive(s_rx.lock);
++
++    int64_t id = noise_ctrl_req_open("GET", url_path, headers, true, media_on_frame,
++                                     (void *)(uintptr_t)generation);
++    if (!id) {
++        return MEDIA_GET_FAILED;
++    }
++    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
++    s_rx.request_id = id;
++    xSemaphoreGive(s_rx.lock);
++
++    int64_t deadline = esp_timer_get_time() + (int64_t)MEDIA_REQ_DEADLINE_MS * 1000;
++    while (esp_timer_get_time() < deadline) {
++        xSemaphoreTake(s_rx.lock, portMAX_DELAY);
++        bool done = s_rx.complete;
++        int status = s_rx.status;
++        xSemaphoreGive(s_rx.lock);
++        if (done) {
++            return status != -1 ? MEDIA_GET_OK : MEDIA_GET_FAILED;
++        }
++        if (media_stopped()) {
++            noise_ctrl_req_cancel(id);
++            return MEDIA_GET_STOPPED;
++        }
++        vTaskDelay(pdMS_TO_TICKS(MEDIA_POLL_MS));
++    }
++    noise_ctrl_req_cancel(id);
++    return MEDIA_GET_FAILED;
++}
++
++static size_t media_chunk_want(void) {
++    size_t want = noise_ctrl_req_max_body();
++    if (want > MEDIA_FETCH_CHUNK) want = MEDIA_FETCH_CHUNK;
++    return want ? want : 1;
++}
++
++// --- The sidecar ----------------------------------------------------------
++//
++// "<path>.json", written by the VM side while it appends:
++// {"state":"streaming"|"done"|"error","bytes_written":N,
++// "final_bytes":N|null,...}. It is the only end signal a growing file
++// has; a finished file without one ends at its short read.
++
++typedef enum {
++    MEDIA_SIDE_ABSENT,    /* no sidecar, or unreadable */
++    MEDIA_SIDE_STREAMING,
++    MEDIA_SIDE_DONE,
++    MEDIA_SIDE_ERROR,
++    MEDIA_SIDE_STOPPED,
++} media_side_t;
++
++static media_side_t media_sidecar(const char *url_path, uint8_t *buf,
++                                  size_t *written_out, size_t *final_out) {
++    size_t len = 0;
++    while (len < MEDIA_SIDECAR_BYTES) {
++        size_t want = media_chunk_want();
++        if (want > MEDIA_SIDECAR_BYTES - len) want = MEDIA_SIDECAR_BYTES - len;
++        media_get_t got = media_get_range(url_path, len, want, buf + len,
++                                          MEDIA_SIDECAR_BYTES - len);
++        if (got == MEDIA_GET_STOPPED) return MEDIA_SIDE_STOPPED;
++        if (got != MEDIA_GET_OK || s_rx.too_large) return MEDIA_SIDE_ABSENT;
++        if (s_rx.status == 416) break;
++        if (s_rx.status == 200) {
++            if (len) return MEDIA_SIDE_ABSENT;  /* Range ignored mid-file */
++            len = s_rx.len;
++            break;
++        }
++        if (s_rx.status != 206 && s_rx.status != 0) return MEDIA_SIDE_ABSENT;
++        len += s_rx.len;
++        if (s_rx.len < want) break;
++    }
++    if (!len) return MEDIA_SIDE_ABSENT;
++    cJSON *root = cJSON_ParseWithLength((const char *)buf, len);
++    if (!root) return MEDIA_SIDE_ABSENT;
++    media_side_t side = MEDIA_SIDE_ABSENT;
++    cJSON *state = cJSON_GetObjectItem(root, "state");
++    cJSON *written = cJSON_GetObjectItem(root, "bytes_written");
++    cJSON *final = cJSON_GetObjectItem(root, "final_bytes");
++    if (cJSON_IsNumber(written) && written->valuedouble > 0) {
++        *written_out = (size_t)written->valuedouble;
++    }
++    if (cJSON_IsNumber(final) && final->valuedouble >= 0) {
++        *final_out = (size_t)final->valuedouble;
++    }
++    if (cJSON_IsString(state) && state->valuestring) {
++        if (!strcmp(state->valuestring, "streaming")) side = MEDIA_SIDE_STREAMING;
++        else if (!strcmp(state->valuestring, "done")) side = MEDIA_SIDE_DONE;
++        else if (!strcmp(state->valuestring, "error")) side = MEDIA_SIDE_ERROR;
++    }
++    cJSON_Delete(root);
++    return side;
++}
++
++// --- Decode ---------------------------------------------------------------
++//
++// A transplant of media.file's decode (itself mp3_selftest()'s in
++// muse_chat_session.cpp): minimp3 frames to 16 kHz mono PCM, the SDK's
++// resampler, the same stereo downmix. Here it runs frame by frame as
++// the bytes arrive, keeping the partial frame at the buffer's tail.
++
++typedef struct {
++    uint32_t step;           /* Q16 input samples per output sample */
++    uint32_t pos;
++    int16_t prev;
++} resampler_t;
++
++static void resampler_init(resampler_t *r, int in_rate, int out_rate) {
++    r->step = (uint32_t)(((uint64_t)in_rate << 16) / out_rate);
++    r->pos = 0;
++    r->prev = 0;
++}
++
++/* Linear interpolation; state carries across calls. out must hold n*out/in + 2. */
++static size_t resample(resampler_t *r, const int16_t *in, size_t n, int16_t *out) {
++    size_t o = 0;
++    if (!n) {
++        return 0;
++    }
++    /* Position 0 is the previous call's last sample, k is in[k-1]. */
++    while ((r->pos >> 16) < n) {
++        size_t i = r->pos >> 16;
++        int32_t a = i ? in[i - 1] : r->prev;
++        int32_t b = in[i];
++        /* (b - a) spans 17 bits and the fraction 16, so the product needs 64. */
++        out[o++] = (int16_t)(a + (int32_t)(((int64_t)(b - a) * (int64_t)(r->pos & 0xffff)) >> 16));
++        r->pos += r->step;
++    }
++    r->pos -= n << 16;
++    r->prev = in[n - 1];
++    return o;
++}
++
++// --- Playback -------------------------------------------------------------
++
++typedef struct {
++    media_job_t *job;
++    size_t text_len;
++    char shown[MUSE_CAPTION_MAX];  /* the caption page on screen (small panels) */
++    bool page_tried;               /* the text page was offered to the UI */
++    bool page_shown;               /* it went up full-screen; no caption band */
++    size_t fetched;                /* MP3 bytes fetched in all */
++    size_t handed;                 /* PCM samples handed to the voice task */
++    size_t frames;
++    int rate;
++    bool started;                  /* the first chunk is handed over */
++    size_t last_chunk;             /* samples in the last chunk handed over */
++} media_play_t;
++
++/* Shows the caption page holding byte `at` of the text, if it is not
++ * the one already up. The band is paged at the stock reading pace;
++ * the last page, holding the text's end, is the one at text_len - 1. */
++static void media_caption_at(media_play_t *play, size_t at) {
++    if (at >= play->text_len) at = play->text_len - 1;
++    char page[MUSE_CAPTION_MAX];
++    if (muse_voice_caption_page(play->job->text, at, page, sizeof(page)) &&
++        strcmp(page, play->shown)) {
++        if (muse_ui_show_caption(page, play->job->owner_id)) {
++            strlcpy(play->shown, page, sizeof(play->shown));
++        }
++    }
++}
++
++/* Hands one PCM chunk to the voice task, which frees it after playing.
++ * The lip-sync level for the chunk is set first. The text already
++ * went up on media's own page at the start of the play
++ * (media_show_first_text), doubled over the face and holding the
++ * front, so the stock talk turn's switching behind it is not seen;
++ * here the caption band only turns its pages, from the samples
++ * handed over before this chunk at the stock reading pace (the
++ * chunk itself is the one playing or next, so the band runs at most
++ * a chunk ahead). A page shown whole needs nothing here.
++ * Waiting for the voice task's slot is the backpressure. False if
++ * stopped, or the slot never freed; the caller still owns pcm then. */
++static bool media_hand(media_play_t *play, int16_t *pcm, size_t samples) {
++    media_job_t *job = play->job;
++    if (media_stopped()) return false;
++    if (job->text) {
++        if (!play->page_tried) {
++            /* Nothing could go up at the start; try once here. */
++            play->page_tried = true;
++            media_show_first_text(job->text, job->kind, job->owner_id,
++                                  &play->page_shown, play->shown);
++        }
++        if (!play->page_shown) {
++            media_caption_at(play,
++                             play->handed * MEDIA_CAPTION_BPS / MEDIA_OUT_RATE);
++        }
++        muse_state_set_mode(MUSE_MODE_SPEAKING);
++        int peak = 0;
++        for (size_t i = 0; i < samples; i++) {
++            int v = pcm[i] < 0 ? -pcm[i] : pcm[i];
++            if (v > peak) peak = v;
++        }
++        muse_state_set_level(peak / 32768.0f);
++        s_text_owner_id = job->owner_id;
++    } else if (!play->started) {
++        /* An audio-only play replacing a texted one takes the
++         * page down; on its own it touches nothing. */
++        media_caption_clear(NULL);
++    }
++    int64_t deadline = esp_timer_get_time() + (int64_t)MEDIA_HANDOFF_MAX_MS * 1000;
++    for (;;) {
++        if (media_stopped()) {
++            return false;
++        }
++        if (muse_voice_request_pcm(pcm, samples)) {
++            break;
++        }
++        if (esp_timer_get_time() >= deadline) {
++            return false;
++        }
++        vTaskDelay(pdMS_TO_TICKS(MEDIA_HANDOFF_POLL_MS));
++    }
++    play->handed += samples;
++    play->last_chunk = samples;
++    if (!play->started) {
++        play->started = true;
++        ESP_LOGI(TAG, "streaming %s: first chunk handed over at %u ms, %u bytes fetched",
++                 job->path,
++                 (unsigned)((esp_timer_get_time() - job->t0_us) / 1000),
++                 (unsigned)play->fetched);
++        media_reply(job, true, play->fetched, NULL, NULL);
++    }
++    return true;
++}
++
++/* Ends a play that got going: the last chunk handed over is still
++ * playing (or next), so the speaking mode stays for its length,
++ * unless a newer command has already replaced this play. The own
++ * page is not taken down and there is no return to the avatar: it
++ * stays up until a tap or the next command. Only the level and mode
++ * underneath settle. The caption band runs at reading pace, slower
++ * than the voice, so on a long text it is still part-way through
++ * when the audio ends; it keeps turning at the same pace until the
++ * last page, holding the text's end, is up. A newer command stops
++ * that wait like any other part of the play. */
++static void media_finish(media_play_t *play) {
++    ESP_LOGI(TAG, "streamed %u bytes of MP3 from %s, %u frames at %d Hz -> %u samples (%.2f s)",
++             (unsigned)play->fetched, play->job->path, (unsigned)play->frames,
++             play->rate, (unsigned)play->handed,
++             play->handed / (double)MEDIA_OUT_RATE);
++    if (!play->job->text) return;
++    int64_t until = esp_timer_get_time() +
++                    (int64_t)play->last_chunk * 1000000 / MEDIA_OUT_RATE;
++    while (!media_stopped() && esp_timer_get_time() < until) {
++        vTaskDelay(pdMS_TO_TICKS(MEDIA_HANDOFF_POLL_MS));
++    }
++    if (media_stopped()) return;
++    muse_state_set_level(0);
++    muse_state_set_mode(MUSE_MODE_IDLE);
++    if (play->page_shown || !play->text_len) return;
++    size_t at = play->handed * MEDIA_CAPTION_BPS / MEDIA_OUT_RATE;
++    media_caption_at(play, at);   /* the page the pace has reached by now */
++    int64_t t0 = esp_timer_get_time();
++    while (!media_stopped() && at < play->text_len - 1) {
++        vTaskDelay(pdMS_TO_TICKS(MEDIA_HANDOFF_POLL_MS));
++        size_t advanced = at + (size_t)((esp_timer_get_time() - t0) *
++                                        MEDIA_CAPTION_BPS / 1000000);
++        media_caption_at(play, advanced);
++        if (advanced >= play->text_len - 1) break;
++    }
++}
++
++/* Fails a play: answered if it never started, logged if it had. Its
++ * own text comes down; a play that never started also takes down a
++ * replaced play's text, since nothing newer is on screen yet. */
++static void media_fail(media_play_t *play, const char *code, const char *message) {
++    if (play->started) {
++        ESP_LOGW(TAG, "streaming %s stopped after %u bytes: %s",
++                 play->job->path, (unsigned)play->fetched, message);
++    } else {
++        media_reply(play->job, false, 0, code, message);
++    }
++    media_caption_clear(play->started ? play->job : NULL);
++}
++
++static void media_run(media_job_t *job) {
++    media_play_t play = { .job = job };
++    play.text_len = job->text ? strlen(job->text) : 0;
++    /* First the own page, then the sequential processing: the text
++     * goes up before any fetch or decode, covering the stock talk
++     * turn's display behind it while the audio is on its way. */
++    if (job->text) {
++        play.page_tried = media_show_first_text(job->text, job->kind,
++                                                job->owner_id,
++                                                &play.page_shown, play.shown);
++        s_text_owner_id = job->owner_id;
++    }
++    char *url_path = vm_file_request_path(job->path);
++    char side_path[sizeof(job->path) + sizeof(".json")];
++    snprintf(side_path, sizeof(side_path), "%s.json", job->path);
++    char *side_url = vm_file_request_path(side_path);
++    uint8_t *buf = psram_alloc(MEDIA_BUF_BYTES);
++    uint8_t *side_buf = psram_alloc(MEDIA_SIDECAR_BYTES);
++    mp3dec_t *dec = psram_alloc(sizeof(mp3dec_t));
++    int16_t *frame = psram_alloc(MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(int16_t));
++    int16_t *pcm = psram_alloc(MEDIA_PCM_SAMPLES * sizeof(int16_t));
++    if (!url_path || !side_url || !buf || !side_buf || !dec || !frame || !pcm) {
++        media_fail(&play, "out_of_memory", "could not allocate the media buffers");
++        goto out;
++    }
++    mp3dec_init(dec);
++    resampler_t rs = {0, 0, 0};   /* resampler_init() runs on the first frame's rate */
++    size_t buf_len = 0;           /* fetched bytes in buf */
++    size_t buf_off = 0;           /* decoded up to here; the tail is a partial frame */
++    size_t pcm_n = 0;             /* samples in pcm, not yet handed over */
++    size_t offset = 0;            /* the next Range fetch starts here */
++    bool eof = false;
++    bool side_seen = false;       /* a sidecar said streaming/done/error once */
++    int64_t last_progress = esp_timer_get_time();
++
++    for (;;) {
++        if (media_stopped()) {
++            goto superseded;
++        }
++        int64_t now = esp_timer_get_time();
++        if (!play.started && now - job->t0_us > (int64_t)MEDIA_FIRST_MS * 1000) {
++            media_fail(&play, "timeout", "no audio arrived in time");
++            goto out;
++        }
++        if (!eof && now - last_progress > (int64_t)MEDIA_STALL_MS * 1000) {
++            media_fail(&play, "timeout", "the stream stopped growing");
++            goto out;
++        }
++
++        /* Decode every complete frame in hand. */
++        bool progressed = false;
++        while (buf_off < buf_len) {
++            mp3dec_frame_info_t info;
++            int samples = mp3dec_decode_frame(dec, buf + buf_off,
++                                              (int)(buf_len - buf_off), frame, &info);
++            if (!info.frame_bytes ||
++                (size_t)info.frame_bytes > buf_len - buf_off) {
++                break;   /* a partial frame: fetch more, or the end */
++            }
++            if (samples > 0 && info.hz > 0) {
++                if (info.channels == 2) {
++                    for (int k = 0; k < samples; k++) {
++                        frame[k] = (frame[2 * k] + frame[2 * k + 1]) / 2;
++                    }
++                }
++                if (play.rate != info.hz) {
++                    play.rate = info.hz;
++                    resampler_init(&rs, info.hz, MEDIA_OUT_RATE);
++                }
++                size_t room = (size_t)samples * MEDIA_OUT_RATE / (size_t)info.hz + 2;
++                if (pcm_n + room > MEDIA_PCM_SAMPLES) {
++                    if (!media_hand(&play, pcm, pcm_n)) {
++                        if (media_stopped()) goto superseded;
++                        media_fail(&play, "busy",
++                                   "the voice task already has a play pending");
++                        goto out;
++                    }
++                    pcm = psram_alloc(MEDIA_PCM_SAMPLES * sizeof(int16_t));
++                    pcm_n = 0;
++                    if (!pcm) {
++                        media_fail(&play, "out_of_memory",
++                                   "could not allocate the media buffers");
++                        goto out;
++                    }
++                }
++                pcm_n += resample(&rs, frame, (size_t)samples, pcm + pcm_n);
++                play.frames++;
++            }
++            buf_off += (size_t)info.frame_bytes;
++            progressed = true;
++            if (media_stopped()) break;
++        }
++        if (progressed) continue;
++
++        /* Nothing decodable in hand. The first chunk goes out once
++         * enough is fetched, without waiting to fill a whole second. */
++        if (!play.started && pcm_n && (play.fetched >= MEDIA_START_BYTES || eof)) {
++            if (!media_hand(&play, pcm, pcm_n)) {
++                if (media_stopped()) goto superseded;
++                media_fail(&play, "busy", "the voice task already has a play pending");
++                goto out;
++            }
++            pcm = psram_alloc(MEDIA_PCM_SAMPLES * sizeof(int16_t));
++            pcm_n = 0;
++            if (!pcm) {
++                media_fail(&play, "out_of_memory", "could not allocate the media buffers");
++                goto out;
++            }
++            continue;
++        }
++        if (eof) {
++            break;
++        }
++        if (buf_off) {
++            memmove(buf, buf + buf_off, buf_len - buf_off);
++            buf_len -= buf_off;
++            buf_off = 0;
++        }
++        if (buf_len >= MEDIA_BUF_BYTES) {
++            media_fail(&play, "decode_failed", "the file could not be decoded");
++            goto out;
++        }
++
++        /* Fetch the next piece. */
++        size_t want = media_chunk_want();
++        if (want > MEDIA_BUF_BYTES - buf_len) want = MEDIA_BUF_BYTES - buf_len;
++        media_get_t got = media_get_range(url_path, offset, want,
++                                          buf + buf_len, MEDIA_BUF_BYTES - buf_len);
++        if (got == MEDIA_GET_STOPPED) continue;
++        if (got != MEDIA_GET_OK) {
++            media_fail(&play, "fetch_failed", "the media request did not complete");
++            goto out;
++        }
++        if (s_rx.too_large) {
++            media_fail(&play, "too_large", "the media reply was too large");
++            goto out;
++        }
++        bool caught_up = false;
++        if (s_rx.status == 416) {
++            caught_up = true;
++        } else if (s_rx.status == 200) {
++            if (offset) {
++                media_fail(&play, "fetch_failed",
++                           "the server answered a range request with the whole file");
++                goto out;
++            }
++            buf_len += s_rx.len;
++            offset += s_rx.len;
++            play.fetched += s_rx.len;
++            last_progress = esp_timer_get_time();
++            caught_up = true;   /* the whole file, as it stands now */
++        } else if (s_rx.status == 206 || s_rx.status == 0) {
++            if (s_rx.len) {
++                buf_len += s_rx.len;
++                offset += s_rx.len;
++                play.fetched += s_rx.len;
++                last_progress = esp_timer_get_time();
++            }
++            caught_up = s_rx.len < want;
++        } else if (s_rx.status == 404 && !offset) {
++            caught_up = true;   /* not created yet: the parallel start */
++        } else {
++            char msg[64];
++            snprintf(msg, sizeof(msg), "media request failed (status %d)", s_rx.status);
++            media_fail(&play, "fetch_failed", msg);
++            goto out;
++        }
++        if (play.fetched > MEDIA_MAX_BYTES) {
++            media_fail(&play, "too_large", "the media file is larger than the limit");
++            goto out;
++        }
++        if (!caught_up) continue;
++
++        /* At the writer's tail, or at a finished file's end: the
++         * sidecar tells which. */
++        size_t written = 0, final = 0;
++        media_side_t side = media_sidecar(side_url, side_buf, &written, &final);
++        if (side == MEDIA_SIDE_STOPPED) continue;
++        if (side != MEDIA_SIDE_ABSENT) side_seen = true;
++        switch (side) {
++        case MEDIA_SIDE_DONE:
++            if (offset >= final) {
++                eof = true;
++            }   /* else the rest is already there: fetch it now */
++            break;
++        case MEDIA_SIDE_ERROR:
++            if (offset) {
++                ESP_LOGW(TAG, "streaming %s: the VM side failed after %u bytes",
++                         job->path, (unsigned)offset);
++                eof = true;   /* play what arrived */
++            } else {
++                media_fail(&play, "fetch_failed", "the stream failed on the VM");
++                goto out;
++            }
++            break;
++        case MEDIA_SIDE_STREAMING:
++            if (written > offset) break;   /* more is already there */
++            vTaskDelay(pdMS_TO_TICKS(MEDIA_CATCHUP_MS));
++            break;
++        case MEDIA_SIDE_ABSENT:
++            if (!side_seen && offset) {
++                eof = true;   /* a finished file, no sidecar */
++            } else {
++                vTaskDelay(pdMS_TO_TICKS(MEDIA_CATCHUP_MS));
++            }
++            break;
++        case MEDIA_SIDE_STOPPED:
++            break;
++        }
++    }
++
++    /* The end: hand over the last partial chunk, if any. */
++    if (pcm_n) {
++        if (!media_hand(&play, pcm, pcm_n)) {
++            if (media_stopped()) {
++                goto superseded;
++            } else {
++                media_fail(&play, "busy", "the voice task already has a play pending");
++            }
++            goto out;
++        }
++        pcm = NULL;   /* the voice task owns it now */
++        pcm_n = 0;
++    }
++    if (!play.started) {
++        media_fail(&play, "decode_failed", "the file could not be decoded");
++        goto out;
++    }
++    /* The fetch and decode buffers are done with: free them before
++     * media_finish(), whose caption tail can wait at reading pace
++     * long after the audio ends. The page itself stays up (its
++     * text is the label's copy now), and the job's text is freed
++     * by the worker once the tail is over. */
++    free(url_path);
++    url_path = NULL;
++    free(side_url);
++    side_url = NULL;
++    free(buf);
++    buf = NULL;
++    free(side_buf);
++    side_buf = NULL;
++    free(dec);
++    dec = NULL;
++    free(frame);
++    frame = NULL;
++    free(pcm);
++    pcm = NULL;
++    media_finish(&play);
++    goto out;
++superseded:
++    media_reply(job, false, 0, "superseded",
++                "replaced by a newer media.stream_file");
++out:
++    /* No late frame may write into a freed fetch buffer. */
++    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
++    s_rx.buf = NULL;
++    s_rx.cap = 0;
++    s_rx.len = 0;
++    xSemaphoreGive(s_rx.lock);
++    free(url_path);
++    free(side_url);
++    free(buf);
++    free(side_buf);
++    free(dec);
++    free(frame);
++    free(pcm);
++}
++
++/* One resident worker runs the plays: fetch, decode, and hand PCM
++ * chunks to the voice task, which owns playback from there. The task
++ * is created on the first command and never exits, so a play costs no
++ * task creation (the bench selftest's decode task is per-run; this one
++ * is not, because media.stream_file is a command, not a bench test). */
++static void media_worker(void *arg) {
++    (void)arg;
++    for (;;) {
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        media_job_t *job = s_pending;
++        if (job) {
++            s_pending = NULL;
++            s_current = job;
++            atomic_store(&s_stop, false);
++        }
++        xSemaphoreGive(s_lock);
++        if (!job) {
++            xSemaphoreTake(s_wake, portMAX_DELAY);
++            continue;
++        }
++        media_run(job);
++        xSemaphoreTake(s_lock, portMAX_DELAY);
++        s_current = NULL;
++        xSemaphoreGive(s_lock);
++        media_free_job(job);
++    }
++}
++
++/* Copies text, truncated to MEDIA_TEXT_MAX bytes at a UTF-8 boundary.
++ * NULL for no text (absent or empty), and on allocation failure. */
++static char *media_copy_text(const char *text) {
++    if (!text || !text[0]) return NULL;
++    size_t len = strlen(text);
++    size_t n = 0;
++    while (n < len) {
++        unsigned char c = (unsigned char)text[n];
++        size_t step = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
++        if (step > len - n) step = len - n;
++        if (n + step > MEDIA_TEXT_MAX) break;
++        n += step;
++    }
++    char *copy = psram_alloc(n + 1);
++    if (!copy) return NULL;
++    memcpy(copy, text, n);
++    copy[n] = '\0';
++    return copy;
++}
++
++bool muse_media_start(const char *path, const char *text, const char *kind,
++                      muse_media_done_cb done, void *user,
++                      const char **code, const char **message) {
++    if (!done || !path || !path[0] || strlen(path) >= 256) {
++        *code = "missing_param";
++        *message = "path is required";
++        return false;
++    }
++    /* kind picks how text is shown; omitted is "page" (as before
++     * kind existed), an unknown kind is an error rather than a
++     * silent fall-back, and without text kind is ignored. */
++    media_kind_t media_kind = MEDIA_KIND_PAGE;
++    if (text && text[0] && kind) {
++        if (!strcmp(kind, "page")) {
++            media_kind = MEDIA_KIND_PAGE;
++        } else if (!strcmp(kind, "caption")) {
++            media_kind = MEDIA_KIND_CAPTION;
++        } else {
++            *code = "invalid_params";
++            *message = "kind must be \"caption\" or \"page\"";
++            return false;
++        }
++    }
++    /* Command dispatch is serialized on the session task, so the lazy
++     * start below cannot race itself. */
++    if (!s_lock) {
++        s_lock = xSemaphoreCreateMutex();
++        s_wake = xSemaphoreCreateBinary();
++        s_rx.lock = xSemaphoreCreateMutex();
++        if (!s_lock || !s_wake || !s_rx.lock ||
++            xTaskCreateWithCaps(media_worker, "muse_media", MEDIA_STACK_BYTES, NULL,
++                                5, NULL, MALLOC_CAP_SPIRAM) != pdPASS) {
++            if (s_lock) vSemaphoreDelete(s_lock);
++            if (s_wake) vSemaphoreDelete(s_wake);
++            if (s_rx.lock) vSemaphoreDelete(s_rx.lock);
++            s_lock = NULL;
++            s_wake = NULL;
++            s_rx.lock = NULL;
++            *code = "out_of_memory";
++            *message = "could not start the media worker";
++            return false;
++        }
++    }
++    media_job_t *job = calloc(1, sizeof(*job));
++    if (!job) {
++        *code = "out_of_memory";
++        *message = "could not allocate the media job";
++        return false;
++    }
++    strncpy(job->path, path, sizeof(job->path) - 1);
++    job->kind = media_kind;
++    job->text = media_copy_text(text);
++    if (text && text[0] && !job->text) {
++        free(job);
++        *code = "out_of_memory";
++        *message = "could not allocate the page text";
++        return false;
++    }
++    static uintptr_t next_owner_id;
++    job->owner_id = ++next_owner_id;
++    job->done = done;
++    job->user = user;
++    job->t0_us = esp_timer_get_time();
++
++    xSemaphoreTake(s_lock, portMAX_DELAY);
++    media_job_t *replaced = s_pending;
++    s_pending = job;
++    if (s_current) {
++        atomic_store(&s_stop, true);
++    }
++    xSemaphoreGive(s_lock);
++    xSemaphoreGive(s_wake);
++    if (replaced) {
++        media_reply(replaced, false, 0, "superseded",
++                    "replaced by a newer media.stream_file");
++        media_free_job(replaced);
++    }
++    return true;
++}
++
++#endif  // CONFIG_HOMEHUB_MP3_COMMAND
+diff --git a/esp32/main/muse_media.h b/esp32/main/muse_media.h
+new file mode 100644
+index 0000000..9736d14
+--- /dev/null
++++ b/esp32/main/muse_media.h
+@@ -0,0 +1,71 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The media.stream_file command's result, in display.draw_file's shape.
++ * On success `bytes` is the MP3 bytes fetched when playback started and
++ * `ms` the time until playback started. On failure `code` and `message`
++ * say why, in the same words as the other commands' errors; a play
++ * replaced by a newer command before it started reports code
++ * "superseded". The strings are valid only for the duration of the
++ * callback. */
++typedef struct {
++    bool ok;
++    size_t bytes;
++    uint32_t ms;
++    const char *code;
++    const char *message;
++} muse_media_result_t;
++
++typedef void (*muse_media_done_cb)(const muse_media_result_t *r, void *user);
++
++/* Plays the MP3 file at `path` on the VM, following it while it is
++ * still being appended to: a resident worker Range-fetches the file,
++ * decodes the frames that have arrived and hands PCM chunks to the
++ * voice task, which owns playback. A finished file plays the same way.
++ * The end of a growing file is read from a "<path>.json" sidecar
++ * ({"state":"streaming"|"done"|"error","bytes_written":N,
++ * "final_bytes":N}); without a sidecar, a short read at the end of a
++ * non-empty file is the end. With `text` (plain text, no markdown,
++ * truncated to 2000 bytes at a UTF-8 boundary) `kind` picks how it is
++ * shown: "page" (the default when omitted) puts the whole text up at
++ * once as a full-screen page where the panel can hold one, paging
++ * down at reading pace over the avatar, and falls back to the caption
++ * band on a smaller panel; "caption" is the stock caption band from
++ * the start, paged through in step with the played samples at the
++ * stock reading pace. An unknown kind is an error. Without text,
++ * audio only, and kind is ignored. One play is held at a time: a new call
++ * discards the current play (a PCM chunk already handed to the voice
++ * task still plays out) and replaces any play still waiting to start.
++ * Reports through `done` once the first PCM chunk is handed to the
++ * voice task (or at once, with an error). False, with *code and
++ * *message set, if the play cannot start. */
++bool muse_media_start(const char *path, const char *text, const char *kind,
++                      muse_media_done_cb done, void *user,
++                      const char **code, const char **message);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
+index 35631c3..da62b34 100644
+--- a/esp32/main/noise_control.cpp
++++ b/esp32/main/noise_control.cpp
+@@ -2220,6 +2220,45 @@ static char *build_register_json(void) {
+         add_command(commands, gray_command, gray_help, gray_required, row_params());
+         cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, gray_command), "timeout_ms", 150000);
+ #endif
++#endif
++#if CONFIG_HOMEHUB_MP3_COMMAND
++        cJSON *media_required = cJSON_CreateObject();
++        cJSON_AddItemToObject(media_required, "path",
++                              string_param("Path of the MP3 file on this VM, relative, "
++                                           "as the VM's file API takes it, e.g. "
++                                           "workspace/reply.mp3. The file may still be "
++                                           "growing; a <path>.json sidecar reporting "
++                                           "streaming/done tells the gadget where the "
++                                           "end is."));
++        cJSON *media_optional = cJSON_CreateObject();
++        cJSON_AddItemToObject(media_optional, "text",
++                              string_param("Text shown while the audio plays, "
++                                           "as kind picks: a full page of it at "
++                                           "once, or the caption band. Plain "
++                                           "text only, no markdown, up to 2000 "
++                                           "bytes; longer is truncated. Omit "
++                                           "for audio only."));
++        cJSON_AddItemToObject(media_optional, "kind",
++                              string_param("How text is shown: \"page\" "
++                                           "(the default) is a full page of "
++                                           "text at once where the screen can "
++                                           "hold one, captions on a smaller "
++                                           "screen; \"caption\" is the "
++                                           "caption band, advancing at reading "
++                                           "pace with the audio. Ignored "
++                                           "without text."));
++        add_command(commands, "media.stream_file",
++                    "Play an MP3 file from this VM as audio, starting before "
++                    "the file is complete: the file may still be appended to "
++                    "while it plays, and a finished file plays the same way. "
++                    "A new call replaces the current playback. With text, "
++                    "it is shown while the audio plays: as a page by "
++                    "default, or as captions with kind \"caption\"; "
++                    "without text, audio only. Replies when playback "
++                    "starts.",
++                    media_required, media_optional);
++        cJSON_AddNumberToObject(
++            cJSON_GetObjectItem(commands, "media.stream_file"), "timeout_ms", 35000);
+ #endif
+         add_command(commands, "display.show_animation", restore, nullptr, nullptr);
+ #if CONFIG_MUSE_SESSION_IMAGE
