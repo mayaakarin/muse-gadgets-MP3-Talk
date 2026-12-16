@@ -31,7 +31,7 @@ Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ペ
     - 無いと内部メモリ約31.6KBでdraw_file(画像送信)が failed to allocate になる。入れた後は内部54,263Bで画像は送れるようになる
     既存のdraw_file利用するときは必須
 
-- `media_stream_file.patch` — ESP32側。muse-gadget-sdk `e1daf8d`（2026-12-09）に対する統合パッチ1本、10ファイル +1481/-2
+- `media_stream_file.patch` — ESP32側。muse-gadget-sdk `8e5cc11`（2026-12-16）に対する統合パッチ1本、11ファイル +1669/-2
 - `speak_stream.py` — VM側。TTSの出力を追記中のMP3ファイルへ書き続けるスクリプト
 
 ## 仕組み
@@ -61,10 +61,10 @@ Muse Gadget（ESP32）で、Museの返答を音声＋字幕（または全面ペ
 
 - テスト機: ESP32-S3、PSRAMあり、240x320で実機確認（FNK0104B）。200x200未満の画面は `page` でも字幕帯に落ちる
 - 標準のCJK_Font(自分は必要なので入れました）
-- 土台は muse-gadget-sdk `e1daf8d`。パッチはそのまま当たることを確認済み（2026-12-16、素のtreeで `git apply --check`）
+- 土台は muse-gadget-sdk `8e5cc11`。パッチはそのまま当たることを確認済み（2026-12-16、素のtreeで `git apply --check`）
 
 ```
-git checkout e1daf8d
+git checkout 8e5cc11
 git apply media_stream_file.patch
 ```
 

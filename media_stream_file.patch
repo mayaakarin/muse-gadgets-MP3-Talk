@@ -1,430 +1,73 @@
 diff --git a/esp32/components/muse/muse_ui.c b/esp32/components/muse/muse_ui.c
-index 9d12dea..d8dfdea 100644
+index 7fc17c4..dd77236 100644
 --- a/esp32/components/muse/muse_ui.c
 +++ b/esp32/components/muse/muse_ui.c
-@@ -572,6 +572,22 @@ static uint16_t *s_image_buf;
- static atomic_uint s_image_hide_ms;
- static lv_area_t s_image_area;
- static bool s_image_dirty;
-+#if CONFIG_HOMEHUB_MP3_COMMAND
-+static lv_obj_t *s_media_parent; /* the screen the own page is built on (build_overlays) */
-+static lv_obj_t *s_media_layer; /* media.stream_file's own page, doubled over the face */
-+static lv_obj_t *s_text_view;   /* its full-screen reader (kind "page") */
-+static lv_obj_t *s_text_lbl;
-+static lv_obj_t *s_media_caption;  /* its caption band (kind "caption") */
-+static SemaphoreHandle_t s_text_mutex;
-+static char *s_text_buf;        /* page text handed over, waiting for text_sync() */
-+static char *s_caption_buf;     /* caption handed over, waiting for text_sync() */
-+static bool s_text_shown;
-+static bool s_text_hide;        /* muse_ui_hide_text() waiting for a frame */
-+static uintptr_t s_text_owner;  /* whose page is up (or handed over), 0 for none */
-+static uintptr_t s_text_dismissed;  /* owner closed by a tap: its later captions stay down */
-+static int64_t s_text_page_us;  /* when the reader last paged down */
-+static int s_text_page_chars;   /* chars on one reader page, for pacing */
-+#endif
- static bool s_ready;
- /* The avatar face (muse_ui_face_bg_set): the picture under the home's
-  * chrome in Pixel Muse's place. s_face_bg_buf is what LVGL draws (LVGL task
-@@ -2301,6 +2317,206 @@ static void image_hide_locked(void)
-     xSemaphoreGive(s_image_mutex);
- }
+@@ -16,6 +16,13 @@
  
+ #include "muse_theme_lvgl.h"
+ #include "muse_ui.h"
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+static void on_text_clicked(lv_event_t *e);
-+
-+/* media.stream_file's own page, doubled over the face: a transparent
-+ * full-screen layer holding the front, with the avatar reply's
-+ * caption band and the page reply's reader on it. The stock UI
-+ * keeps switching behind it unseen. A tap on it closes it.
-+ * The reader is in the caption font at its full 16 px for every
-+ * script (the caption band's small Latin font is not used there),
-+ * wrapping to the panel, and only built where a page fits (200 px
-+ * or more each way); smaller panels keep the caption band.
-+ * Built on the first text handed over and deleted when the page
-+ * closes (text_release_locked), so a gadget that is not showing
-+ * media text holds none of its objects or label copies. With the
-+ * display lock held (text_sync, the frame tick). */
-+static void build_media_layer(void)
-+{
-+    s_media_layer = lv_obj_create(s_media_parent ? s_media_parent : lv_screen_active());
-+    lv_obj_remove_style_all(s_media_layer);
-+    lv_obj_set_size(s_media_layer, s_w, s_h);
-+    lv_obj_set_pos(s_media_layer, 0, 0);
-+    lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_SCROLLABLE);
-+    lv_obj_add_flag(s_media_layer, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
-+    lv_obj_add_event_cb(s_media_layer, on_text_clicked, LV_EVENT_CLICKED, NULL);
-+    s_media_caption = make_label(s_media_layer, caption_font(), COLOR_CAPTION);
-+    lv_obj_set_size(s_media_caption, SMALL_BAND_W, caption_band_h());
-+    lv_obj_set_style_pad_ver(s_media_caption, 2, 0);
-+    lv_obj_set_style_pad_hor(s_media_caption, 6, 0);
-+    lv_obj_set_style_text_line_space(s_media_caption, 2, 0);
-+    muse_theme_set_style_bg_color(s_media_caption, lv_color_black(), 0);
-+    lv_obj_set_style_bg_opa(s_media_caption, LV_OPA_70, 0);
-+    lv_label_set_long_mode(s_media_caption, LV_LABEL_LONG_MODE_DOTS);
-+    lv_obj_align(s_media_caption, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
-+    lv_obj_add_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
-+    if (s_w >= 200 && s_h >= 200) {
-+        s_text_view = lv_obj_create(s_media_layer);
-+        lv_obj_set_size(s_text_view, s_w, s_h);
-+        lv_obj_set_pos(s_text_view, 0, 0);
-+        lv_obj_set_style_bg_color(s_text_view, lv_color_hex(0x000000), 0);
-+        lv_obj_set_style_bg_opa(s_text_view, LV_OPA_COVER, 0);
-+        lv_obj_set_style_border_width(s_text_view, 0, 0);
-+        lv_obj_set_style_pad_all(s_text_view, 8, 0);
-+        lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
-+        lv_obj_add_event_cb(s_text_view, on_text_clicked, LV_EVENT_CLICKED, NULL);
-+        s_text_lbl = lv_label_create(s_text_view);
-+        lv_obj_set_width(s_text_lbl, s_w - 16);
-+        lv_obj_set_style_text_font(s_text_lbl, caption_font(), 0);
-+        lv_obj_set_style_text_color(s_text_lbl, lv_color_hex(COLOR_CAPTION), 0);
-+        lv_obj_set_style_text_align(s_text_lbl, LV_TEXT_ALIGN_LEFT, 0);
-+        lv_label_set_long_mode(s_text_lbl, LV_LABEL_LONG_MODE_WRAP);
-+    }
-+}
-+
-+/* With the display lock and s_text_mutex held. The page closes for
-+ * good until the next text: handed-over text that never went up is
-+ * freed, and the layer with its reader, caption band and their
-+ * label copies is deleted rather than hidden, so none of it is
-+ * held while the face is back. Async: a tap closes the page from
-+ * inside the layer's own event. */
-+static void text_release_locked(void)
-+{
-+    heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
-+    s_text_buf = NULL;
-+    heap_caps_free(s_caption_buf);
-+    s_caption_buf = NULL;
-+    s_text_owner = 0;
-+    if (s_media_layer) {
-+        lv_obj_delete_async(s_media_layer);
-+        s_media_layer = NULL;
-+        s_text_view = NULL;
-+        s_text_lbl = NULL;
-+        s_media_caption = NULL;
-+    }
-+    s_text_shown = false;
-+    s_text_hide = false;
-+    s_text_page_chars = 0;
-+}
-+
-+/* With the display lock held. */
-+static void text_hide_locked(void)
-+{
-+    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
-+    text_release_locked();
-+    xSemaphoreGive(s_text_mutex);
-+}
-+
-+/* UTF-8 code points, not bytes: pacing is per character read. */
-+static int count_text_points(const char *s)
-+{
-+    int n = 0;
-+    while (*s) {
-+        if ((*s & 0xC0) != 0x80) n++;
-+        s++;
-+    }
-+    return n;
-+}
-+
-+/* Page interval from the page's character count: 3 s base + 100 ms per
-+ * character, capped at 30 s. A full 240x320 page holds ~190 chars, so it
-+ * gets ~22 s instead of the old fixed 3 s; a short note stays near 3 s.
-+ * 100 ms/char is ~600 chars/min, a comfortable reading pace; adjust the
-+ * constant if it still feels fast or slow. (The kind:"text" reader's
-+ * pacing, kept as it was: the page is for reading, and the voice's own
-+ * pace is not known until the stream ends.) */
-+static int64_t text_page_interval_us(void)
-+{
-+    int64_t us = 3000000LL + (int64_t)s_text_page_chars * 100000LL;
-+    if (us > 30000000LL) us = 30000000LL;
-+    return us;
-+}
-+
-+/* Each frame: shows handed-over text on media's own page and pages the
-+ * reader down at reading pace. The page holds the front: it is moved
-+ * back over whatever the stock UI put up, so a talk turn's switching
-+ * behind it is not seen. Nothing here takes it down at a play's end;
-+ * a tap or the next command does. */
-+static void text_sync(void)
-+{
-+    if (!s_text_mutex) return;
-+    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
-+    if ((s_caption_buf || s_text_buf) && !s_media_layer) {
-+        build_media_layer();
-+    }
-+    if (s_caption_buf) {
-+        /* The caption band on the own page, over the avatar: the small
-+         * screen's band as set_caption_font() dresses it (CJK in the
-+         * 16 px caption font, else two lines of unscii-8). */
-+        bool cjk = muse_text_has_cjk(s_caption_buf);
-+        lv_obj_set_style_text_font(s_media_caption,
-+                                   cjk ? caption_font() : &lv_font_unscii_8, 0);
-+        lv_obj_set_height(s_media_caption,
-+                          cjk ? lv_font_get_line_height(caption_font()) + 6
-+                              : caption_band_h());
-+        lv_obj_align(s_media_caption, LV_ALIGN_BOTTOM_MID, 0, SMALL_BAND_Y);
-+        lv_label_set_text(s_media_caption, s_caption_buf);
-+        heap_caps_free(s_caption_buf);
-+        s_caption_buf = NULL;
-+        if (s_text_view) {
-+            lv_label_set_text(s_text_lbl, "");   /* the reader's copy goes back */
-+            lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
-+        }
-+        lv_obj_remove_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
-+        muse_menu_close();
-+        lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_HIDDEN);
-+        muse_state_set_asleep(false);
-+        s_text_shown = true;
-+        s_text_hide = false;
-+    }
-+    if (s_text_buf) {
-+        int total_chars = count_text_points(s_text_buf);
-+        lv_label_set_text(s_text_lbl, s_text_buf);
-+        heap_caps_free(s_text_buf);
-+        s_text_buf = NULL;
-+        lv_obj_scroll_to(s_text_view, 0, 0, LV_ANIM_OFF);
-+        muse_menu_close();
-+        lv_label_set_text(s_media_caption, "");   /* the band's copy goes back */
-+        lv_obj_add_flag(s_media_caption, LV_OBJ_FLAG_HIDDEN);
-+        lv_obj_remove_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
-+        lv_obj_remove_flag(s_media_layer, LV_OBJ_FLAG_HIDDEN);
-+        lv_obj_update_layout(s_text_view);
-+        muse_state_set_asleep(false);
-+        s_text_shown = true;
-+        s_text_hide = false;
-+        /* Chars on one page = total chars / page count, from the laid-out
-+         * content height; the scroll step is one page (s_h - 48). The last
-+         * page may be shorter, so its interval is a slight overestimate. */
-+        int page_h = s_h - 48;
-+        int content_h = lv_obj_get_height(s_text_lbl);
-+        int pages = (content_h > 0 && page_h > 0)
-+                        ? (content_h + page_h - 1) / page_h : 1;
-+        s_text_page_chars = total_chars / pages;
-+        if (s_text_page_chars < 1) s_text_page_chars = 1;
-+        s_text_page_us = esp_timer_get_time();
-+    }
-+    if (s_text_hide) {
-+        text_release_locked();   /* closed by the next command: nothing held */
-+    }
-+    if (s_text_shown) {
-+        lv_obj_move_foreground(s_media_layer);   /* the own page holds the front */
-+    }
-+    if (s_text_shown && s_text_view && !lv_obj_has_flag(s_text_view, LV_OBJ_FLAG_HIDDEN) &&
-+        esp_timer_get_time() - s_text_page_us > text_page_interval_us()) {
-+        if (lv_obj_get_scroll_bottom(s_text_view) > 0) {
-+            lv_obj_scroll_by(s_text_view, 0, -(s_h - 48), LV_ANIM_ON);
-+        }
-+        s_text_page_us = esp_timer_get_time();
-+    }
-+    xSemaphoreGive(s_text_mutex);
-+}
-+
-+static void on_text_clicked(lv_event_t *e)
-+{
-+    (void)e;
-+    /* A tap closes the own page; this play's later captions (handed
-+     * over chunk by chunk) do not put it back up. */
-+    s_text_dismissed = s_text_owner;
-+    text_hide_locked();
-+}
++/* media.stream_file's own text display (main/muse_media_ui.h, out of
++ * this component's reach): the stock UI only calls in. */
++void muse_media_ui_set_parent(void *screen, int band_w, int band_y);
++void muse_media_ui_sync(void);
++void muse_media_ui_hide_now(void);
 +#endif
-+
- /* Each frame: takes the image down when its time on screen is up
-  * (muse_ui_image_hide_after), shows a new one and redraws
-  * what the download changed. */
-@@ -2327,6 +2543,9 @@ static void image_sync(void)
+ #include "muse_home.h"
+ #include "muse_swipe.h"
+ #include "muse_mic_ring.h"
+@@ -2352,6 +2359,9 @@ static void image_sync(void)
          s_image_dsc.data_size = (size_t)s_w * s_h * sizeof(uint16_t);
          s_image_dsc.data = (const uint8_t *)s_image_buf;
          muse_menu_close();
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+        text_hide_locked();   /* the text reader sits over the image */
++        muse_media_ui_hide_now();   /* the text reader sits over the image */
 +#endif
          lv_image_set_src(s_image, &s_image_dsc);
          lv_obj_remove_flag(s_image, LV_OBJ_FLAG_HIDDEN);
          if (!muse_passcode_ui_locked_face()) {
-@@ -2815,6 +3034,14 @@ static void build_overlays(void)
+@@ -2840,6 +2850,9 @@ static void build_overlays(void)
      lv_obj_set_pos(s_image, 0, 0);
      lv_obj_add_flag(s_image, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
      lv_obj_add_event_cb(s_image, on_image_clicked, LV_EVENT_CLICKED, NULL);
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+    /* media.stream_file's own page is not built here: text_sync()
-+     * builds it on the first text handed over and deletes it when
-+     * the page closes, so it holds nothing while the face is up.
-+     * Only its parent screen is remembered, so it is rebuilt on
-+     * the same screen it was first built on. */
-+    s_media_parent = scr;
++    muse_media_ui_set_parent(scr, SMALL_BAND_W, SMALL_BAND_Y);
 +#endif
  #if CONFIG_MUSE_WATCHER_CAMERA
      s_camera_hint = lv_btn_create(scr);
      lv_obj_set_size(s_camera_hint, 244, 46);
-@@ -4060,6 +4287,9 @@ static void frame_tick_body(void)
+@@ -4085,6 +4098,9 @@ static void frame_tick_body(void)
          send_snapshot();
      }
      image_sync();
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+    text_sync();
++    muse_media_ui_sync();
 +#endif
  #if CONFIG_MUSE_BOARD_WXM_WG1200
      notify_sync();
  #endif
-@@ -4080,6 +4310,8 @@ static void frame_tick_body(void)
- #endif
-         if (to_face) {
-             image_hide_locked();
-+            /* media.stream_file's own page is not taken down here: it
-+             * holds the front over the talk turn's switching. */
-             muse_ui_show_face();
-         }
- #if CONFIG_MUSE_VOICE_NOTE_TOGGLE
-@@ -4131,6 +4363,9 @@ static void frame_tick_body(void)
+@@ -4156,6 +4172,9 @@ static void frame_tick_body(void)
  #endif
      if (muse_menu_tick(now)) {
          image_hide_locked();
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+        text_hide_locked();
++        muse_media_ui_hide_now();
 +#endif
          return;   /* the menu covers the face */
      }
      if (s_image_dsc.data && !image_held_off()) {
-@@ -4345,6 +4580,9 @@ esp_err_t muse_ui_start(void)
-     }
- 
-     s_image_mutex = xSemaphoreCreateMutex();
-+#if CONFIG_HOMEHUB_MP3_COMMAND
-+    s_text_mutex = xSemaphoreCreateMutex();
-+#endif
-     muse_board->display_lock(-1);
-     /* Until someone picks a Text size, replies keep the size they had before
-      * there was one: Montserrat 14 on a small screen's full-screen page,
-@@ -4600,12 +4838,93 @@ void muse_ui_image_hide(void)
+@@ -4628,6 +4647,9 @@ void muse_ui_image_hide(void)
      }
      muse_board->display_lock(-1);
      image_hide_locked();
 +#if CONFIG_HOMEHUB_MP3_COMMAND
-+    text_hide_locked();   /* back to the face clears the reader too */
++    muse_media_ui_hide_now();   /* back to the face clears the reader too */
 +#endif
  #if CONFIG_MUSE_WATCHER_CAMERA
      if (s_camera_hint) lv_obj_add_flag(s_camera_hint, LV_OBJ_FLAG_HIDDEN);
  #endif
-     muse_board->display_unlock();
- }
- 
-+#if CONFIG_HOMEHUB_MP3_COMMAND
-+bool muse_ui_show_text(const char *text, uintptr_t owner)
-+{
-+    if (!s_ready || s_w < 200 || s_h < 200 || !text || !text[0]) {
-+        return false;   /* no page fits this panel; the caption band takes it */
-+    }
-+    size_t len = strlen(text);
-+    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
-+    if (!copy) {
-+        return false;
-+    }
-+    memcpy(copy, text, len + 1);
-+    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
-+    if (owner == s_text_dismissed) {
-+        heap_caps_free(copy);   /* closed by a tap: stays down */
-+        xSemaphoreGive(s_text_mutex);
-+        return true;
-+    }
-+    heap_caps_free(s_text_buf);
-+    s_text_buf = copy;
-+    heap_caps_free(s_caption_buf);
-+    s_caption_buf = NULL;
-+    s_text_owner = owner;
-+    s_text_hide = false;
-+    xSemaphoreGive(s_text_mutex);
-+    return true;
-+}
-+
-+/* One caption page of an avatar reply, on the own page's band over the
-+ * avatar. Handed over chunk by chunk as the play goes; the last one
-+ * stays up after the play ends, until a tap or the next command. */
-+bool muse_ui_show_caption(const char *text, uintptr_t owner)
-+{
-+    if (!s_ready || !text || !text[0]) {
-+        return false;
-+    }
-+    size_t len = strlen(text);
-+    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
-+    if (!copy) {
-+        return false;
-+    }
-+    memcpy(copy, text, len + 1);
-+    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
-+    if (owner == s_text_dismissed) {
-+        heap_caps_free(copy);   /* closed by a tap: stays down */
-+        xSemaphoreGive(s_text_mutex);
-+        return true;
-+    }
-+    heap_caps_free(s_caption_buf);
-+    s_caption_buf = copy;
-+    heap_caps_free(s_text_buf);
-+    s_text_buf = NULL;
-+    s_text_owner = owner;
-+    s_text_hide = false;
-+    xSemaphoreGive(s_text_mutex);
-+    return true;
-+}
-+
-+/* Only the owner's page comes down: a replaced play's cleanup, arriving
-+ * after its replacement's page is already up, leaves that page alone. */
-+void muse_ui_hide_text(uintptr_t owner)
-+{
-+    if (!s_ready) {
-+        return;
-+    }
-+    xSemaphoreTake(s_text_mutex, portMAX_DELAY);
-+    if (s_text_owner == owner) {
-+        heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
-+        s_text_buf = NULL;
-+        heap_caps_free(s_caption_buf);
-+        s_caption_buf = NULL;
-+        s_text_owner = 0;
-+        s_text_hide = true;
-+    }
-+    xSemaphoreGive(s_text_mutex);
-+}
-+#endif
-+
- #if CONFIG_MUSE_BOARD_WXM_WG1200
- static void clean_notify_text(char *dst, size_t cap, const char *src, const char *fallback)
- {
-diff --git a/esp32/components/muse/muse_ui.h b/esp32/components/muse/muse_ui.h
-index ca6ad75..9d7ad71 100644
---- a/esp32/components/muse/muse_ui.h
-+++ b/esp32/components/muse/muse_ui.h
-@@ -98,6 +98,28 @@ void muse_ui_image_hide(void);
-  * from the frame tick; 0 or less cancels a pending hide. A new image's first
-  * rectangle or any hide cancels it too. Logged on mg.image. */
- void muse_ui_image_hide_after(int ms);
-+#if CONFIG_HOMEHUB_MP3_COMMAND
-+/*
-+ * media.stream_file's text, from any task, on its own page doubled
-+ * over the face and holding the front (the stock talk turn switches
-+ * behind it unseen). muse_ui_show_text() is the page reply: on a panel
-+ * that can hold a page of text (200 px or more each way, the small
-+ * layout's own bound; the FNK0104B's 240x320 qualifies) the whole text
-+ * goes up at once as a full-screen reader, paging down at reading
-+ * pace. muse_ui_show_caption() is the avatar reply: one caption page
-+ * on the own page's band over the avatar. Either stays up after the
-+ * play ends, until a tap, the next command (muse_ui_hide_text() or a
-+ * new owner's text), the menu or a new image. The text is copied, and
-+ * `owner` (any nonzero value the caller keeps) names whose page it
-+ * is. show_text is false on a smaller panel (the caller falls back to
-+ * the caption band), without PSRAM for it, or before the UI is up.
-+ */
-+bool muse_ui_show_text(const char *text, uintptr_t owner);
-+bool muse_ui_show_caption(const char *text, uintptr_t owner);
-+/* From any task: take the own page down on the next frame, if the
-+ * page up (or handed over) is `owner`'s; another owner's page stays. */
-+void muse_ui_hide_text(uintptr_t owner);
-+#endif
- /*
-  * The avatar face (main/mg_face.h), from any task: px is a full-panel
-  * RGB565 picture (native order, heap_caps_malloc'd, the scrim already baked
 diff --git a/esp32/components/muse/muse_voice.c b/esp32/components/muse/muse_voice.c
-index fe845e7..d2af060 100644
+index 3acca03..df9706e 100644
 --- a/esp32/components/muse/muse_voice.c
 +++ b/esp32/components/muse/muse_voice.c
 @@ -36,6 +36,7 @@
@@ -433,9 +76,9 @@ index fe845e7..d2af060 100644
  #include "muse_chat.h"
 +#include "muse_chat_priv.h"   /* muse_hatch_caption_at, for muse_voice_caption_page */
  #include "muse_input.h"
+ #include "muse_passcode.h"
  #include "muse_mem.h"
- #if CONFIG_MUSE_PHOTO_NOTES
-@@ -362,6 +363,9 @@ static volatile float s_monitor_db = -100.0f;
+@@ -376,6 +377,9 @@ static volatile float s_monitor_db = -100.0f;
  static volatile bool s_chirp;
  static volatile bool s_loopback;
  static volatile bool s_mp3test;
@@ -445,16 +88,16 @@ index fe845e7..d2af060 100644
  static atomic_int s_call_view;
  static atomic_bool s_ptt_call;
  static atomic_bool s_shutdown;
-@@ -2652,7 +2656,7 @@ static void voice_task(void *arg)
+@@ -2820,7 +2824,7 @@ static void voice_task(void *arg)
               * does the wake word opt-in. Not muse_wakeword_listening(): it
               * reads false while resting, and briefly after a reply until the
               * wake task applies playback off. */
 -            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_loopback && !client_playing() &&
 +            bool rest = asleep && battery && !s_chirp && !s_mp3test && !s_media_play && !s_loopback && !client_playing() &&
                          !muse_wakeword_enabled();
- #if HOLD_NOTES
-             /* A press goes first: send_held() leaves it queued and returns
-@@ -2685,7 +2689,7 @@ static void voice_task(void *arg)
+ #if CONFIG_MUSE_REALTIME_VOICE
+             rest = rest && !call_waiting();   /* a call asked for (muse_input_call wakes this wait) starts now */
+@@ -2862,7 +2866,7 @@ static void voice_task(void *arg)
                  muse_state_wait_awake(s_waiting ? HELD_POLL_MS : REST_BACKSTOP_MS);
                  continue;
              }
@@ -463,7 +106,7 @@ index fe845e7..d2af060 100644
                  claim_audio(true);
              }
              if (s_chirp) {
-@@ -2707,6 +2711,20 @@ static void voice_task(void *arg)
+@@ -2884,6 +2888,20 @@ static void voice_task(void *arg)
                  muse_wakeword_set_playback(false);
                  pre_reset();
              }
@@ -484,7 +127,7 @@ index fe845e7..d2af060 100644
              if (s_loopback) {
                  s_loopback = false;
                  muse_wakeword_set_playback(true);
-@@ -3061,6 +3079,23 @@ void muse_voice_request_mp3test(void)
+@@ -3283,6 +3301,23 @@ void muse_voice_request_mp3test(void)
      muse_state_nudge();
  }
  
@@ -509,10 +152,10 @@ index fe845e7..d2af060 100644
  {
      return s_resting;
 diff --git a/esp32/components/muse/muse_voice.h b/esp32/components/muse/muse_voice.h
-index 15eb53e..50abcdc 100644
+index a313bfa..2a9f2f1 100644
 --- a/esp32/components/muse/muse_voice.h
 +++ b/esp32/components/muse/muse_voice.h
-@@ -83,6 +83,18 @@ void muse_voice_request_loopback(void);
+@@ -87,6 +87,18 @@ void muse_voice_request_loopback(void);
  /* Bench test: decodes and plays a built-in MP3 reply. */
  void muse_voice_request_mp3test(void);
  
@@ -532,18 +175,19 @@ index 15eb53e..50abcdc 100644
   * A musegadgets client's assistant_state (mg_assistant_state_t), for the
   * face after a BLE turn; idle when it disconnects. Any task.
 diff --git a/esp32/main/CMakeLists.txt b/esp32/main/CMakeLists.txt
-index 8ea7608..9cf10bc 100644
+index 43d3539..c7f65cf 100644
 --- a/esp32/main/CMakeLists.txt
 +++ b/esp32/main/CMakeLists.txt
-@@ -39,6 +39,7 @@ set(GADGET_SRCS
+@@ -39,6 +39,8 @@ set(GADGET_SRCS
      "bug_report.c"
      "ota.c"
      "image_fetch.c"
 +    "muse_media.c"
++    "muse_media_ui.c"
      "session_image.c"
      "mg_face.c"
      "mg_face_core.c"
-@@ -95,6 +96,7 @@ set(GADGET_REQUIRES
+@@ -95,6 +97,7 @@ set(GADGET_REQUIRES
      mbedtls
      efuse
      muse
@@ -552,10 +196,10 @@ index 8ea7608..9cf10bc 100644
      muse_image_id
      # WebAssembly apps (CONFIG_MUSE_WASM_APPS); without them it builds nothing.
 diff --git a/esp32/main/Kconfig.projbuild b/esp32/main/Kconfig.projbuild
-index 29c6452..5816352 100644
+index fe1c82a..0d9205a 100644
 --- a/esp32/main/Kconfig.projbuild
 +++ b/esp32/main/Kconfig.projbuild
-@@ -939,6 +939,22 @@ menu "ESP32 Device SDK"
+@@ -926,6 +926,22 @@ menu "ESP32 Device SDK"
              image: the display backends, the LED matrix, and boards with the
              full UI, PSRAM for the image and a JPEG decoder in ROM or hardware.
  
@@ -579,7 +223,7 @@ index 29c6452..5816352 100644
          bool "The avatar face: the user's Muse avatar as the home's background"
          # Its decoder is the ROM's TJpgDec, which the ESP32-P4 doesn't have.
 diff --git a/esp32/main/app.c b/esp32/main/app.c
-index bf430bb..e2942f6 100644
+index 121b510..ef8b5c0 100644
 --- a/esp32/main/app.c
 +++ b/esp32/main/app.c
 @@ -81,6 +81,7 @@
@@ -590,7 +234,7 @@ index bf430bb..e2942f6 100644
  #include "noise_tunnel.h"
  #include "led_status.h"
  #include "session_image.h"
-@@ -3306,6 +3307,25 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
+@@ -3987,6 +3988,25 @@ static void draw_url_done(const image_fetch_result_t *r, void *user) {
      noise_ctrl_send_command_result(ctx->session_generation, ctx->request_id, result);
      free(ctx);
  }
@@ -616,7 +260,7 @@ index bf430bb..e2942f6 100644
  #endif
  
  #if CONFIG_MUSE_WATCHER_CAMERA || CONFIG_MUSE_P4_CSI_CAMERA || CONFIG_MUSE_MOSAICO_CAMERA
-@@ -3961,6 +3981,40 @@ static cJSON *on_ws_command(
+@@ -4750,6 +4770,40 @@ static cJSON *on_ws_command(
          cJSON_AddBoolToObject(async, "_async", true);
          return async;
      }
@@ -659,7 +303,7 @@ index bf430bb..e2942f6 100644
          cJSON *result = cJSON_CreateObject();
 diff --git a/esp32/main/muse_media.c b/esp32/main/muse_media.c
 new file mode 100644
-index 0000000..7a31597
+index 0000000..8fb09f0
 --- /dev/null
 +++ b/esp32/main/muse_media.c
 @@ -0,0 +1,909 @@
@@ -702,7 +346,7 @@ index 0000000..7a31597
 +
 +#include "minimp3.h"
 +#include "muse_state.h"
-+#include "muse_ui.h"
++#include "muse_media_ui.h"
 +#include "muse_voice.h"
 +
 +static const char *TAG = "link.media";
@@ -805,7 +449,7 @@ index 0000000..7a31597
 +    uintptr_t shown = s_text_owner_id;
 +    s_text_owner_id = 0;
 +    muse_state_set_level(0);
-+    muse_ui_hide_text(shown);
++    muse_media_ui_hide(shown);
 +    muse_state_set_mode(MUSE_MODE_IDLE);
 +}
 +
@@ -820,11 +464,11 @@ index 0000000..7a31597
 +                                  uintptr_t owner_id, bool *page_shown,
 +                                  char *shown) {
 +    *page_shown = kind == MEDIA_KIND_PAGE &&
-+                  muse_ui_show_text(text, owner_id);
++                  muse_media_ui_show_text(text, owner_id);
 +    if (*page_shown) return true;
 +    char page[MUSE_CAPTION_MAX];
 +    if (muse_voice_caption_page(text, 0, page, sizeof(page)) && page[0] &&
-+        muse_ui_show_caption(page, owner_id)) {
++        muse_media_ui_show_caption(page, owner_id)) {
 +        strlcpy(shown, page, MUSE_CAPTION_MAX);
 +        return true;
 +    }
@@ -1055,7 +699,7 @@ index 0000000..7a31597
 +    char page[MUSE_CAPTION_MAX];
 +    if (muse_voice_caption_page(play->job->text, at, page, sizeof(page)) &&
 +        strcmp(page, play->shown)) {
-+        if (muse_ui_show_caption(page, play->job->owner_id)) {
++        if (muse_media_ui_show_caption(page, play->job->owner_id)) {
 +            strlcpy(play->shown, page, sizeof(play->shown));
 +        }
 +    }
@@ -1649,11 +1293,529 @@ index 0000000..9736d14
 +#ifdef __cplusplus
 +}
 +#endif
+diff --git a/esp32/main/muse_media_ui.c b/esp32/main/muse_media_ui.c
+new file mode 100644
+index 0000000..aac997c
+--- /dev/null
++++ b/esp32/main/muse_media_ui.c
+@@ -0,0 +1,443 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "muse_media_ui.h"
++#include "sdkconfig.h"
++
++#if CONFIG_HOMEHUB_MP3_COMMAND
++
++#include <stddef.h>
++#include <string.h>
++
++#include "esp_heap_caps.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "lvgl.h"
++#include "muse_menu.h"
++#include "muse_state.h"
++#include "muse_text.h"
++#include "muse_theme_lvgl.h"
++
++/* The stock caption colour (muse_ui.c's COLOR_CAPTION), kept here so
++ * this file needs nothing from inside the stock UI. */
++#define MEDIA_COLOR_CAPTION 0xd8d2ff
++
++static lv_obj_t *s_parent;      /* the screen the own layer is built on */
++static int s_band_w;            /* the stock caption band's width/offset, */
++static int s_band_y;            /* handed over with the parent */
++static lv_obj_t *s_layer;       /* the own page, doubled over the face */
++static lv_obj_t *s_text_view;   /* its full-screen reader (kind "page") */
++static lv_obj_t *s_text_lbl;
++static lv_obj_t *s_caption;     /* its caption band (kind "caption") */
++static SemaphoreHandle_t s_mutex;
++static char *s_text_buf;        /* page text handed over, waiting for sync */
++static char *s_caption_buf;     /* caption handed over, waiting for sync */
++static bool s_shown;
++static bool s_hide;             /* muse_media_ui_hide() waiting for a frame */
++static uintptr_t s_owner;       /* whose page is up (or handed over), 0 for none */
++static uintptr_t s_dismissed;   /* owner closed by a tap: its later captions stay down */
++static int64_t s_page_us;       /* when the reader last paged down */
++static int s_page_chars;        /* chars on one reader page, for pacing */
++
++/* The panel's size, from the parent screen the stock UI handed over
++ * (the display itself before that). */
++static int panel_w(void)
++{
++    int w = s_parent ? lv_obj_get_width(s_parent) : 0;
++    return w > 0 ? w : lv_display_get_horizontal_resolution(lv_display_get_default());
++}
++
++static int panel_h(void)
++{
++    int h = s_parent ? lv_obj_get_height(s_parent) : 0;
++    return h > 0 ? h : lv_display_get_vertical_resolution(lv_display_get_default());
++}
++
++/* The caption fonts, taken from muse_ui.c (caption_font() and its
++ * helpers are static there): unscii-16 for captions and replies; with
++ * CONFIG_MUSE_CJK_FONT, a copy that falls back to Unifont's 16x16 CJK,
++ * the same cell, for what unscii lacks. With CONFIG_MUSE_EMOJI, the
++ * last fallback is the emoji, 16 px images two cells wide. */
++#if CONFIG_MUSE_CJK_FONT_NOTO
++LV_FONT_DECLARE(muse_font_cjk_noto_16)
++#define MEDIA_CJK_FONT muse_font_cjk_noto_16
++#elif CONFIG_MUSE_CJK_FONT
++LV_FONT_DECLARE(muse_font_cjk_16)
++#define MEDIA_CJK_FONT muse_font_cjk_16
++#endif
++#if CONFIG_MUSE_EMOJI
++LV_FONT_DECLARE(muse_font_emoji_16)
++#endif
++#if CONFIG_MUSE_LATIN_FONT
++LV_FONT_DECLARE(muse_font_latin_16)
++/* Unifont's 8x16 for a caption with accented letters; with
++ * CONFIG_MUSE_EMOJI, a copy that falls back to the emoji. */
++static const lv_font_t *latin_caption_font(void)
++{
++#if CONFIG_MUSE_EMOJI
++    static lv_font_t font;
++    if (!font.get_glyph_dsc) {
++        font = muse_font_latin_16;
++        font.fallback = &muse_font_emoji_16;
++    }
++    return &font;
++#else
++    return &muse_font_latin_16;
++#endif
++}
++#endif
++
++static const lv_font_t *caption_font(void)
++{
++#if CONFIG_MUSE_CJK_FONT || CONFIG_MUSE_EMOJI
++    static lv_font_t font;
++    if (!font.get_glyph_dsc) {
++        font = lv_font_unscii_16;
++#if CONFIG_MUSE_EMOJI
++        font.fallback = &muse_font_emoji_16;
++#endif
++#if CONFIG_MUSE_CJK_FONT
++        font.fallback = &MEDIA_CJK_FONT;
++#if CONFIG_MUSE_LATIN_FONT || CONFIG_MUSE_EMOJI
++        static lv_font_t cjk;   /* and a copy of that for accented letters and emoji among CJK */
++        cjk = MEDIA_CJK_FONT;
++#if CONFIG_MUSE_LATIN_FONT
++        cjk.fallback = latin_caption_font();
++#else
++        cjk.fallback = &muse_font_emoji_16;
++#endif
++        font.fallback = &cjk;
++#endif
++#endif
++    }
++    return &font;
++#else
++    return &lv_font_unscii_16;
++#endif
++}
++
++/* The small screen's caption band: two lines of unscii-8, as replies
++ * are paged there, 2 px apart with 2 px above and below
++ * (muse_ui.c's caption_band_h(), taken over). */
++static int caption_band_h(void)
++{
++    return 2 * lv_font_get_line_height(&lv_font_unscii_8) + 2 + 2 * 2;
++}
++
++/* muse_ui.c's make_label(), taken over. */
++static lv_obj_t *make_label(lv_obj_t *parent, const lv_font_t *font, uint32_t color)
++{
++    lv_obj_t *l = lv_label_create(parent);
++    lv_obj_set_style_text_font(l, font, 0);
++    muse_theme_set_style_text_color(l, lv_color_hex(color), 0);
++    lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
++    lv_label_set_text(l, "");
++    return l;
++}
++
++static void on_text_clicked(lv_event_t *e);
++
++/* media.stream_file's own page, doubled over the face: a transparent
++ * full-screen layer holding the front, with the avatar reply's
++ * caption band and the page reply's reader on it. The stock UI
++ * keeps switching behind it unseen. A tap on it closes it.
++ * The reader is in the caption font at its full 16 px for every
++ * script (the caption band's small Latin font is not used there),
++ * wrapping to the panel, and only built where a page fits (200 px
++ * or more each way); smaller panels keep the caption band.
++ * Built on the first text handed over and deleted when the page
++ * closes (text_release_locked), so a gadget that is not showing
++ * media text holds none of its objects or label copies. With the
++ * display lock held (muse_media_ui_sync, the frame tick). */
++static void build_layer(void)
++{
++    int w = panel_w(), h = panel_h();
++    s_layer = lv_obj_create(s_parent ? s_parent : lv_screen_active());
++    lv_obj_remove_style_all(s_layer);
++    lv_obj_set_size(s_layer, w, h);
++    lv_obj_set_pos(s_layer, 0, 0);
++    lv_obj_remove_flag(s_layer, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(s_layer, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(s_layer, on_text_clicked, LV_EVENT_CLICKED, NULL);
++    s_caption = make_label(s_layer, caption_font(), MEDIA_COLOR_CAPTION);
++    lv_obj_set_size(s_caption, s_band_w > 0 ? s_band_w : w, caption_band_h());
++    lv_obj_set_style_pad_ver(s_caption, 2, 0);
++    lv_obj_set_style_pad_hor(s_caption, 6, 0);
++    lv_obj_set_style_text_line_space(s_caption, 2, 0);
++    muse_theme_set_style_bg_color(s_caption, lv_color_black(), 0);
++    lv_obj_set_style_bg_opa(s_caption, LV_OPA_70, 0);
++    lv_label_set_long_mode(s_caption, LV_LABEL_LONG_MODE_DOTS);
++    lv_obj_align(s_caption, LV_ALIGN_BOTTOM_MID, 0, s_band_y);
++    lv_obj_add_flag(s_caption, LV_OBJ_FLAG_HIDDEN);
++    if (w >= 200 && h >= 200) {
++        s_text_view = lv_obj_create(s_layer);
++        lv_obj_set_size(s_text_view, w, h);
++        lv_obj_set_pos(s_text_view, 0, 0);
++        lv_obj_set_style_bg_color(s_text_view, lv_color_hex(0x000000), 0);
++        lv_obj_set_style_bg_opa(s_text_view, LV_OPA_COVER, 0);
++        lv_obj_set_style_border_width(s_text_view, 0, 0);
++        lv_obj_set_style_pad_all(s_text_view, 8, 0);
++        lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_event_cb(s_text_view, on_text_clicked, LV_EVENT_CLICKED, NULL);
++        s_text_lbl = lv_label_create(s_text_view);
++        lv_obj_set_width(s_text_lbl, w - 16);
++        lv_obj_set_style_text_font(s_text_lbl, caption_font(), 0);
++        lv_obj_set_style_text_color(s_text_lbl, lv_color_hex(MEDIA_COLOR_CAPTION), 0);
++        lv_obj_set_style_text_align(s_text_lbl, LV_TEXT_ALIGN_LEFT, 0);
++        lv_label_set_long_mode(s_text_lbl, LV_LABEL_LONG_MODE_WRAP);
++    }
++}
++
++/* With the display lock and s_mutex held. The page closes for
++ * good until the next text: handed-over text that never went up is
++ * freed, and the layer with its reader, caption band and their
++ * label copies is deleted rather than hidden, so none of it is
++ * held while the face is back. Async: a tap closes the page from
++ * inside the layer's own event. */
++static void text_release_locked(void)
++{
++    heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
++    s_text_buf = NULL;
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = NULL;
++    s_owner = 0;
++    if (s_layer) {
++        lv_obj_delete_async(s_layer);
++        s_layer = NULL;
++        s_text_view = NULL;
++        s_text_lbl = NULL;
++        s_caption = NULL;
++    }
++    s_shown = false;
++    s_hide = false;
++    s_page_chars = 0;
++}
++
++void muse_media_ui_hide_now(void)
++{
++    if (!s_mutex) return;
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    text_release_locked();
++    xSemaphoreGive(s_mutex);
++}
++
++/* UTF-8 code points, not bytes: pacing is per character read. */
++static int count_text_points(const char *s)
++{
++    int n = 0;
++    while (*s) {
++        if ((*s & 0xC0) != 0x80) n++;
++        s++;
++    }
++    return n;
++}
++
++/* Page interval from the page's character count: 3 s base + 100 ms per
++ * character, capped at 30 s. A full 240x320 page holds ~190 chars, so it
++ * gets ~22 s instead of the old fixed 3 s; a short note stays near 3 s.
++ * 100 ms/char is ~600 chars/min, a comfortable reading pace; adjust the
++ * constant if it still feels fast or slow. (The kind:"text" reader's
++ * pacing, kept as it was: the page is for reading, and the voice's own
++ * pace is not known until the stream ends.) */
++static int64_t text_page_interval_us(void)
++{
++    int64_t us = 3000000LL + (int64_t)s_page_chars * 100000LL;
++    if (us > 30000000LL) us = 30000000LL;
++    return us;
++}
++
++/* Each frame: shows handed-over text on media's own page and pages the
++ * reader down at reading pace. The page holds the front: it is moved
++ * back over whatever the stock UI put up, so a talk turn's switching
++ * behind it is not seen. Nothing here takes it down at a play's end;
++ * a tap or the next command does. Display lock held (the frame tick). */
++void muse_media_ui_sync(void)
++{
++    if (!s_mutex) return;
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    if ((s_caption_buf || s_text_buf) && !s_layer) {
++        build_layer();
++    }
++    if (s_caption_buf) {
++        /* The caption band on the own page, over the avatar: the small
++         * screen's band as the stock caption dresses it (CJK in the
++         * 16 px caption font, else two lines of unscii-8). */
++        bool cjk = muse_text_has_cjk(s_caption_buf);
++        lv_obj_set_style_text_font(s_caption,
++                                   cjk ? caption_font() : &lv_font_unscii_8, 0);
++        lv_obj_set_height(s_caption,
++                          cjk ? lv_font_get_line_height(caption_font()) + 6
++                              : caption_band_h());
++        lv_obj_align(s_caption, LV_ALIGN_BOTTOM_MID, 0, s_band_y);
++        lv_label_set_text(s_caption, s_caption_buf);
++        heap_caps_free(s_caption_buf);
++        s_caption_buf = NULL;
++        if (s_text_view) {
++            lv_label_set_text(s_text_lbl, "");   /* the reader's copy goes back */
++            lv_obj_add_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
++        }
++        lv_obj_remove_flag(s_caption, LV_OBJ_FLAG_HIDDEN);
++        muse_menu_close();
++        lv_obj_remove_flag(s_layer, LV_OBJ_FLAG_HIDDEN);
++        muse_state_set_asleep(false);
++        s_shown = true;
++        s_hide = false;
++    }
++    if (s_text_buf) {
++        int total_chars = count_text_points(s_text_buf);
++        lv_label_set_text(s_text_lbl, s_text_buf);
++        heap_caps_free(s_text_buf);
++        s_text_buf = NULL;
++        lv_obj_scroll_to(s_text_view, 0, 0, LV_ANIM_OFF);
++        muse_menu_close();
++        lv_label_set_text(s_caption, "");   /* the band's copy goes back */
++        lv_obj_add_flag(s_caption, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_remove_flag(s_text_view, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_remove_flag(s_layer, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_update_layout(s_text_view);
++        muse_state_set_asleep(false);
++        s_shown = true;
++        s_hide = false;
++        /* Chars on one page = total chars / page count, from the laid-out
++         * content height; the scroll step is one page (panel height - 48).
++         * The last page may be shorter, so its interval is a slight
++         * overestimate. */
++        int page_h = panel_h() - 48;
++        int content_h = lv_obj_get_height(s_text_lbl);
++        int pages = (content_h > 0 && page_h > 0)
++                        ? (content_h + page_h - 1) / page_h : 1;
++        s_page_chars = total_chars / pages;
++        if (s_page_chars < 1) s_page_chars = 1;
++        s_page_us = esp_timer_get_time();
++    }
++    if (s_hide) {
++        text_release_locked();   /* closed by the next command: nothing held */
++    }
++    if (s_shown) {
++        lv_obj_move_foreground(s_layer);   /* the own page holds the front */
++    }
++    if (s_shown && s_text_view && !lv_obj_has_flag(s_text_view, LV_OBJ_FLAG_HIDDEN) &&
++        esp_timer_get_time() - s_page_us > text_page_interval_us()) {
++        if (lv_obj_get_scroll_bottom(s_text_view) > 0) {
++            lv_obj_scroll_by(s_text_view, 0, -(panel_h() - 48), LV_ANIM_ON);
++        }
++        s_page_us = esp_timer_get_time();
++    }
++    xSemaphoreGive(s_mutex);
++}
++
++static void on_text_clicked(lv_event_t *e)
++{
++    (void)e;
++    /* A tap closes the own page; this play's later captions (handed
++     * over chunk by chunk) do not put it back up. */
++    s_dismissed = s_owner;
++    muse_media_ui_hide_now();
++}
++
++void muse_media_ui_set_parent(void *screen, int band_w, int band_y)
++{
++    /* The own page is not built here: muse_media_ui_sync() builds it
++     * on the first text handed over and deletes it when the page
++     * closes, so it holds nothing while the face is up. Only its
++     * parent screen (and the stock band's place) is remembered, so
++     * it is rebuilt on the same screen it was first built on. */
++    if (!s_mutex) {
++        s_mutex = xSemaphoreCreateMutex();
++    }
++    s_parent = screen;
++    s_band_w = band_w;
++    s_band_y = band_y;
++}
++
++bool muse_media_ui_show_text(const char *text, uintptr_t owner)
++{
++    if (!s_mutex || panel_w() < 200 || panel_h() < 200 || !text || !text[0]) {
++        return false;   /* no page fits this panel; the caption band takes it */
++    }
++    size_t len = strlen(text);
++    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
++    if (!copy) {
++        return false;
++    }
++    memcpy(copy, text, len + 1);
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    if (owner == s_dismissed) {
++        heap_caps_free(copy);   /* closed by a tap: stays down */
++        xSemaphoreGive(s_mutex);
++        return true;
++    }
++    heap_caps_free(s_text_buf);
++    s_text_buf = copy;
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = NULL;
++    s_owner = owner;
++    s_hide = false;
++    xSemaphoreGive(s_mutex);
++    return true;
++}
++
++/* One caption page of an avatar reply, on the own page's band over the
++ * avatar. Handed over chunk by chunk as the play goes; the last one
++ * stays up after the play ends, until a tap or the next command. */
++bool muse_media_ui_show_caption(const char *text, uintptr_t owner)
++{
++    if (!s_mutex || !text || !text[0]) {
++        return false;
++    }
++    size_t len = strlen(text);
++    char *copy = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM);
++    if (!copy) {
++        return false;
++    }
++    memcpy(copy, text, len + 1);
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    if (owner == s_dismissed) {
++        heap_caps_free(copy);   /* closed by a tap: stays down */
++        xSemaphoreGive(s_mutex);
++        return true;
++    }
++    heap_caps_free(s_caption_buf);
++    s_caption_buf = copy;
++    heap_caps_free(s_text_buf);
++    s_text_buf = NULL;
++    s_owner = owner;
++    s_hide = false;
++    xSemaphoreGive(s_mutex);
++    return true;
++}
++
++/* Only the owner's page comes down: a replaced play's cleanup, arriving
++ * after its replacement's page is already up, leaves that page alone. */
++void muse_media_ui_hide(uintptr_t owner)
++{
++    if (!s_mutex) {
++        return;
++    }
++    xSemaphoreTake(s_mutex, portMAX_DELAY);
++    if (s_owner == owner) {
++        heap_caps_free(s_text_buf);   /* a page not yet shown never goes up */
++        s_text_buf = NULL;
++        heap_caps_free(s_caption_buf);
++        s_caption_buf = NULL;
++        s_owner = 0;
++        s_hide = true;
++    }
++    xSemaphoreGive(s_mutex);
++}
++
++#endif /* CONFIG_HOMEHUB_MP3_COMMAND */
+diff --git a/esp32/main/muse_media_ui.h b/esp32/main/muse_media_ui.h
+new file mode 100644
+index 0000000..ae5b1f2
+--- /dev/null
++++ b/esp32/main/muse_media_ui.h
+@@ -0,0 +1,63 @@
++/*
++ * Copyright (c) Meta Platforms, Inc. and affiliates.
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * media.stream_file's own text display, kept out of the stock UI: a
++ * transparent full-screen layer doubled over the face, holding the
++ * front while the stock talk turn switches behind it unseen. The
++ * stock UI only calls in (muse_ui.c: parent hand-over, one sync per
++ * frame, hide when an image, the menu or the animation takes the
++ * screen); everything else lives here.
++ *
++ * muse_media_ui_show_text() is the page reply: on a panel that can
++ * hold a page of text (200 px or more each way) the whole text goes
++ * up at once as a full-screen reader, paging down at reading pace.
++ * muse_media_ui_show_caption() is the avatar reply: one caption page
++ * on the own layer's band over the avatar. Either stays up after the
++ * play ends, until a tap, the next command
++ * (muse_media_ui_hide() or a new owner's text), the menu or a new
++ * image. The text is copied, and `owner` (any nonzero value the
++ * caller keeps) names whose page it is. show_text is false on a
++ * smaller panel (the caller falls back to the caption band), without
++ * PSRAM for the copy, or before the UI is up.
++ */
++bool muse_media_ui_show_text(const char *text, uintptr_t owner);
++bool muse_media_ui_show_caption(const char *text, uintptr_t owner);
++
++/* From any task: take the own page down on the next frame, if the
++ * page up (or handed over) is `owner`'s; another owner's page stays. */
++void muse_media_ui_hide(uintptr_t owner);
++
++/* Stock-UI calls, display lock held: remember the screen the own
++ * layer is built on (with the stock caption band's width and bottom
++ * offset, so the band sits where the stock one does), advance the
++ * display one frame, and take the page down at once. */
++void muse_media_ui_set_parent(void *screen, int band_w, int band_y);
++void muse_media_ui_sync(void);
++void muse_media_ui_hide_now(void);
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/esp32/main/noise_control.cpp b/esp32/main/noise_control.cpp
-index 35631c3..da62b34 100644
+index 39d0e2e..007baff 100644
 --- a/esp32/main/noise_control.cpp
 +++ b/esp32/main/noise_control.cpp
-@@ -2220,6 +2220,45 @@ static char *build_register_json(void) {
+@@ -2403,6 +2403,45 @@ static char *build_register_json(void) {
          add_command(commands, gray_command, gray_help, gray_required, row_params());
          cJSON_AddNumberToObject(cJSON_GetObjectItem(commands, gray_command), "timeout_ms", 150000);
  #endif

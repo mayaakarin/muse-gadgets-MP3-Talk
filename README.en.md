@@ -31,7 +31,7 @@ Puts Muse's reply out as voice + captions (or a full-screen page) on a Muse Gadg
     - Without them, internal memory is about 31.6 KB and draw_file (image sending) fails with failed to allocate. With them, internal memory is 54,263 B and images can be sent
     Required when using the existing draw_file
 
-- `media_stream_file.patch` — ESP32 side. One consolidated patch against muse-gadget-sdk `e1daf8d` (2026-12-09), 10 files, +1481/-2
+- `media_stream_file.patch` — ESP32 side. One consolidated patch against muse-gadget-sdk `8e5cc11` (2026-12-16), 11 files, +1669/-2
 - `speak_stream.py` — VM side. Script that keeps writing the TTS output into an MP3 file that is being appended to
 
 ## How it works
@@ -61,10 +61,10 @@ From the playback side it looks like streaming; from the comms side it is pollin
 
 - Test unit: ESP32-S3, with PSRAM, verified on real hardware at 240x320 (FNK0104B). Screens under 200x200 fall back to the caption band even for `page`
 - Standard CJK font (I needed it, so I enabled it)
-- Base is muse-gadget-sdk `e1daf8d`. Confirmed the patch applies as-is (2026-12-16, `git apply --check` on a pristine tree)
+- Base is muse-gadget-sdk `8e5cc11`. Confirmed the patch applies as-is (2026-12-16, `git apply --check` on a pristine tree)
 
 ```
-git checkout e1daf8d
+git checkout 8e5cc11
 git apply media_stream_file.patch
 ```
 
